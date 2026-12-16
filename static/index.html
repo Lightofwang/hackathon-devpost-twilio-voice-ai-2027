@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CallDesk — 语音预约与工单调度台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">CD</div>
+        <div>
+          <h1 class="brand-title">CallDesk 语音调度台</h1>
+          <p class="brand-sub" id="businessNameLabel">Twilio ConversationRelay · 预约与工单智能体</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button class="nav-btn active" data-view="call-desk">通话台</button>
+        <button class="nav-btn" data-view="calendar">预约日历</button>
+        <button class="nav-btn" data-view="logs">通话记录</button>
+        <button class="nav-btn" data-view="settings">设置</button>
+      </nav>
+
+      <div class="status-badges">
+        <span id="modeBadge" class="badge badge-local">本地模拟（零密钥）</span>
+        <span id="brainBadge" class="badge badge-neutral">规则引擎</span>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- View 1: 通话台 -->
+    <main id="view-call-desk" class="view active">
+      <div class="desk-grid">
+        <!-- Left Panel: Caller & Quick Utterances + Outbound -->
+        <section class="card panel-left">
+          <div class="card-header">
+            <h2>模拟来电控制</h2>
+            <button id="newCallBtn" class="btn btn-sm btn-outline">新通话</button>
+          </div>
+
+          <div class="form-grid-2">
+            <label class="field">
+              <span>来电者姓名</span>
+              <input id="callerNameInput" type="text" value="王小明" placeholder="例如：王小明" />
+            </label>
+            <label class="field">
+              <span>来电号码（脱敏存储）</span>
+              <input id="callerPhoneInput" type="text" value="13800138000" placeholder="可选" />
+            </label>
+          </div>
+
+          <div class="quick-prompts">
+            <span class="section-label">快捷话术（点击即发）</span>
+            <div class="chip-group">
+              <button class="chip" data-utterance="我想预约明天">我想预约明天</button>
+              <button class="chip" data-utterance="我想预约明天下午三点剪头发">预约明天15:00剪发</button>
+              <button class="chip" data-utterance="改到后天下午四点">改到后天16:00</button>
+              <button class="chip" data-utterance="取消我的预约">取消我的预约</button>
+              <button class="chip" data-utterance="查一下我的工单 TK-1001">查工单 TK-1001</button>
+              <button class="chip" data-utterance="你们几点开门？有哪些服务？">营业时间与服务</button>
+              <button class="chip chip-warn" data-utterance="我要转人工客服">转人工</button>
+            </div>
+          </div>
+
+          <form id="utteranceForm" class="utterance-form">
+            <label class="field">
+              <span>模拟来电者说话内容</span>
+              <textarea id="utteranceInput" rows="3" placeholder="输入来电者语音转写文本，例如：我想预约明天下午三点剪头发"></textarea>
+            </label>
+            <div class="row-actions">
+              <button type="submit" class="btn btn-primary" id="sendUtteranceBtn">发送语音轮次</button>
+              <button type="button" class="btn btn-outline hidden" id="voiceInputBtn">麦克风录入</button>
+            </div>
+          </form>
+
+          <hr class="divider" />
+
+          <div class="outbound-box">
+            <div class="card-header compact">
+              <h3>外呼触发器</h3>
+              <span class="hint-text" id="outboundModeHint">本地模拟通道</span>
+            </div>
+            <form id="outboundForm" class="stack-sm">
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>目标号码</span>
+                  <input id="outboundToInput" type="text" value="+14155550199" placeholder="+1..." required />
+                </label>
+                <label class="field">
+                  <span>外呼目的</span>
+                  <select id="outboundPurposeInput">
+                    <option value="appointment_reminder">预约提醒</option>
+                    <option value="reschedule_notice">改期确认</option>
+                    <option value="ticket_followup">工单回访</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>关联预约号（可选）</span>
+                <input id="outboundApptInput" type="text" placeholder="例如：APT-DEMO01" />
+              </label>
+              <button type="submit" class="btn btn-secondary btn-block">发起外呼</button>
+            </form>
+            <div id="outboundResult" class="outbound-result hidden"></div>
+          </div>
+        </section>
+
+        <!-- Middle Panel: Transcript -->
+        <section class="card panel-center">
+          <div class="card-header">
+            <div>
+              <h2>实时通话转写</h2>
+              <span class="meta-line">当前会话：<code id="activeCallId">尚未开始</code></span>
+            </div>
+            <span id="callStatusPill" class="pill pill-idle">待机</span>
+          </div>
+
+          <div id="chatMessages" class="chat-messages">
+            <div class="empty-state">
+              点击左侧快捷话术或输入一句话，即可开始一通零密钥本地模拟通话。
+            </div>
+          </div>
+
+          <form id="interveneForm" class="intervene-bar">
+            <input id="interveneInput" type="text" placeholder="店主人工接管：直接发送一句话给来电者..." />
+            <button type="submit" class="btn btn-outline">人工插话</button>
+          </form>
+        </section>
+
+        <!-- Right Panel: Agent State & Tool Trace -->
+        <section class="card panel-right">
+          <div class="card-header">
+            <h2>智能体大脑与工具轨迹</h2>
+          </div>
+
+          <div class="state-block">
+            <span class="section-label">当前识别意图</span>
+            <div id="intentBadge" class="intent-display">暂无</div>
+          </div>
+
+          <div class="state-block">
+            <span class="section-label">已填充槽位 (Slots)</span>
+            <div id="slotsContainer" class="slots-grid">
+              <span class="muted">等待提取槽位...</span>
+            </div>
+          </div>
+
+          <div class="state-block grow">
+            <span class="section-label">工具调用轨迹 (Tool Calls)</span>
+            <div id="toolTraceList" class="tool-trace-list">
+              <span class="muted">暂无工具调用</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- View 2: 预约日历 -->
+    <main id="view-calendar" class="view">
+      <div class="calendar-toolbar card">
+        <div class="toolbar-group">
+          <label class="inline-field">
+            <span>日期</span>
+            <input id="calDateInput" type="date" />
+          </label>
+          <button id="calTodayBtn" class="btn btn-sm btn-outline">今天</button>
+          <button id="calTomorrowBtn" class="btn btn-sm btn-outline">明天</button>
+          <label class="inline-field">
+            <span>服务</span>
+            <select id="calServiceSelect"></select>
+          </label>
+          <button id="calRefreshBtn" class="btn btn-sm btn-primary">刷新空档</button>
+        </div>
+        <div class="toolbar-group">
+          <label class="inline-checkbox">
+            <input id="calShowAllDates" type="checkbox" />
+            <span>显示全部日期预约</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="calendar-grid">
+        <section class="card">
+          <div class="card-header">
+            <h2>当日空档时段</h2>
+            <span class="hint-text">点击绿色空档可快速填入右侧预约表</span>
+          </div>
+          <div id="slotsBoard" class="slots-board"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>手动新增预约</h2>
+          </div>
+          <form id="manualBookForm" class="stack-sm">
+            <div class="form-grid-2">
+              <label class="field">
+                <span>客户姓名</span>
+                <input id="bookNameInput" type="text" required placeholder="例如：张敏" />
+              </label>
+              <label class="field">
+                <span>联系电话</span>
+                <input id="bookPhoneInput" type="text" placeholder="138..." />
+              </label>
+            </div>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>服务项目</span>
+                <select id="bookServiceSelect"></select>
+              </label>
+              <label class="field">
+                <span>开始时间</span>
+                <input id="bookStartAtInput" type="text" required placeholder="YYYY-MM-DDTHH:MM" />
+              </label>
+            </div>
+            <label class="field">
+              <span>备注</span>
+              <input id="bookNotesInput" type="text" placeholder="可选备注" />
+            </label>
+            <button type="submit" class="btn btn-primary">确认创建预约</button>
+          </form>
+
+          <hr class="divider" />
+
+          <div class="card-header compact">
+            <h3>预约列表</h3>
+            <span id="apptCountLabel" class="hint-text">0 条</span>
+          </div>
+          <div id="appointmentsList" class="appt-list"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- View 3: 通话记录 -->
+    <main id="view-logs" class="view">
+      <section class="card">
+        <div class="card-header wrap">
+          <h2>通话记录与工单查询</h2>
+          <div class="toolbar-group">
+            <label class="inline-field">
+              <span>日期</span>
+              <input id="logDateFilter" type="date" />
+            </label>
+            <label class="inline-field">
+              <span>结果</span>
+              <select id="logOutcomeFilter">
+                <option value="">全部</option>
+                <option value="booked">已预约 (booked)</option>
+                <option value="rescheduled">已改期 (rescheduled)</option>
+                <option value="cancelled">已取消 (cancelled)</option>
+                <option value="ticket_lookup">工单查询 (ticket_lookup)</option>
+                <option value="escalated">转人工 (escalated)</option>
+                <option value="outbound_simulated">模拟外呼 (outbound_simulated)</option>
+                <option value="info">咨询信息 (info)</option>
+                <option value="fallback">兜底 (fallback)</option>
+              </select>
+            </label>
+            <button id="logRefreshBtn" class="btn btn-sm btn-primary">筛选</button>
+            <button id="logClearFilterBtn" class="btn btn-sm btn-outline">重置</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>通话编号</th>
+                <th>开始时间</th>
+                <th>来电者 / 脱敏号码</th>
+                <th>方向 / 模式</th>
+                <th>意图轨迹</th>
+                <th>结果</th>
+                <th>耗时</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="callsTableBody"></tbody>
+          </table>
+        </div>
+
+        <hr class="divider" />
+        <div class="card-header compact">
+          <h3>工单状态列表</h3>
+          <button id="ticketsRefreshBtn" class="btn btn-sm btn-outline">刷新工单</button>
+        </div>
+        <div id="ticketsGrid" class="tickets-grid"></div>
+      </section>
+    </main>
+
+    <!-- View 4: 设置 -->
+    <main id="view-settings" class="view">
+      <section class="card settings-card">
+        <div class="card-header">
+          <h2>营业规则与话术模板设置</h2>
+          <button id="saveSettingsBtn" class="btn btn-primary">保存设置（即时生效）</button>
+        </div>
+
+        <form id="settingsForm" class="settings-grid">
+          <div class="stack-sm">
+            <h3>基础营业规则</h3>
+            <label class="field">
+              <span>门店 / 机构名称</span>
+              <input id="setBusinessName" type="text" required />
+            </label>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>营业开始时间</span>
+                <input id="setOpenTime" type="time" required />
+              </label>
+              <label class="field">
+                <span>营业结束时间</span>
+                <input id="setCloseTime" type="time" required />
+              </label>
+            </div>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>时间步长（分钟）</span>
+                <input id="setSlotStep" type="number" min="5" max="180" required />
+              </label>
+              <label class="field">
+                <span>最小预约提前量（分钟）</span>
+                <input id="setLeadTime" type="number" min="0" max="1440" required />
+              </label>
+            </div>
+            <div class="field">
+              <span>营业日</span>
+              <div id="workDaysGroup" class="weekday-checks">
+                <label><input type="checkbox" value="1" /> 周一</label>
+                <label><input type="checkbox" value="2" /> 周二</label>
+                <label><input type="checkbox" value="3" /> 周三</label>
+                <label><input type="checkbox" value="4" /> 周四</label>
+                <label><input type="checkbox" value="5" /> 周五</label>
+                <label><input type="checkbox" value="6" /> 周六</label>
+                <label><input type="checkbox" value="7" /> 周日</label>
+              </div>
+            </div>
+
+            <div class="card-header compact">
+              <h3>服务项目配置</h3>
+              <button type="button" id="addServiceBtn" class="btn btn-sm btn-outline">+ 添加服务</button>
+            </div>
+            <div id="servicesEditor" class="services-editor"></div>
+          </div>
+
+          <div class="stack-sm">
+            <h3>语音话术模板</h3>
+            <label class="field">
+              <span>欢迎语 (greeting)</span>
+              <textarea id="tplGreeting" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>预约成功 (booking_confirmed)</span>
+              <textarea id="tplBooking" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>改期成功 (reschedule_confirmed)</span>
+              <textarea id="tplReschedule" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>取消确认 (cancel_confirmed)</span>
+              <textarea id="tplCancel" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>转人工话术 (escalate)</span>
+              <textarea id="tplEscalate" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>兜底话术 (fallback)</span>
+              <textarea id="tplFallback" rows="2"></textarea>
+            </label>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <!-- Call Detail Drawer -->
+    <aside id="callDrawer" class="drawer hidden" aria-hidden="true">
+      <div class="drawer-backdrop" id="drawerBackdrop"></div>
+      <div class="drawer-panel">
+        <div class="drawer-header">
+          <div>
+            <h3 id="drawerTitle">通话详情</h3>
+            <p id="drawerMeta" class="hint-text"></p>
+          </div>
+          <button id="closeDrawerBtn" class="btn btn-sm btn-outline">关闭</button>
+        </div>
+        <div id="drawerBody" class="drawer-body"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,123 @@
+"""Unit tests for SQLite business tools, conflict detection, and idempotency."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import date, timedelta
+
+from app.db import db_session, init_db
+from app.models import APIError
+from app.tools import (
+    book_appointment,
+    cancel_appointment,
+    check_availability,
+    escalate_to_human,
+    lookup_ticket,
+    reschedule_appointment,
+)
+
+
+class TestBusinessTools(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db_path = self.tmp.name
+        init_db(self.db_path, seed=True)
+        self.tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+    def tearDown(self) -> None:
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_availability_conflict_and_cancel_frees_slot(self) -> None:
+        slot = f"{self.tomorrow}T15:00"
+        with db_session(self.db_path) as conn:
+            before = check_availability(conn, self.tomorrow, "剪发造型")
+            slot_entry = next(s for s in before["slots"] if s["start_at"] == slot)
+            self.assertTrue(slot_entry["available"])
+
+            appt = book_appointment(conn, "测试用户", "13800138000", "剪发造型", slot)
+            self.assertEqual(appt["status"], "booked")
+
+            # Availability now marks 15:00 unavailable
+            during = check_availability(conn, self.tomorrow, "剪发造型")
+            slot_entry_busy = next(s for s in during["slots"] if s["start_at"] == slot)
+            self.assertFalse(slot_entry_busy["available"])
+
+            # Overlapping booking raises 409 SLOT_CONFLICT
+            with self.assertRaises(APIError) as ctx:
+                book_appointment(conn, "另一位", "13900139000", "剪发造型", slot)
+            self.assertEqual(ctx.exception.code, "SLOT_CONFLICT")
+            self.assertEqual(ctx.exception.status_code, 409)
+
+            # Cancel releases the slot
+            cancelled = cancel_appointment(conn, appointment_id=appt["id"])
+            self.assertEqual(cancelled["status"], "cancelled")
+
+            after = check_availability(conn, self.tomorrow, "剪发造型")
+            slot_entry_free = next(s for s in after["slots"] if s["start_at"] == slot)
+            self.assertTrue(slot_entry_free["available"])
+
+    def test_idempotency_key_prevents_duplicate_booking(self) -> None:
+        slot = f"{self.tomorrow}T16:00"
+        with db_session(self.db_path) as conn:
+            a1 = book_appointment(
+                conn,
+                "幂等客户",
+                "13700137000",
+                "剪发造型",
+                slot,
+                idempotency_key="idem-book-001",
+            )
+            a2 = book_appointment(
+                conn,
+                "幂等客户",
+                "13700137000",
+                "剪发造型",
+                slot,
+                idempotency_key="idem-book-001",
+            )
+            self.assertEqual(a1["id"], a2["id"])
+            self.assertTrue(a2.get("idempotent_replay"))
+
+            count = conn.execute(
+                "SELECT COUNT(*) FROM appointments WHERE start_at = ? AND status = 'booked'",
+                (slot,),
+            ).fetchone()[0]
+            self.assertEqual(count, 1)
+
+    def test_reschedule_and_outside_hours_guard(self) -> None:
+        with db_session(self.db_path) as conn:
+            with self.assertRaises(APIError) as ctx_hours:
+                book_appointment(conn, "夜猫子", "13600136000", "剪发造型", f"{self.tomorrow}T22:00")
+            self.assertEqual(ctx_hours.exception.code, "OUTSIDE_BUSINESS_HOURS")
+
+            a1 = book_appointment(conn, "客户甲", "13600136001", "剪发造型", f"{self.tomorrow}T14:00")
+            book_appointment(conn, "客户乙", "13600136002", "剪发造型", f"{self.tomorrow}T15:00")
+
+            # Cannot reschedule onto occupied slot
+            with self.assertRaises(APIError) as ctx_conflict:
+                reschedule_appointment(conn, appointment_id=a1["id"], new_start_at=f"{self.tomorrow}T15:00")
+            self.assertEqual(ctx_conflict.exception.code, "SLOT_CONFLICT")
+
+            # Can reschedule onto free slot
+            moved = reschedule_appointment(conn, appointment_id=a1["id"], new_start_at=f"{self.tomorrow}T17:00")
+            self.assertEqual(moved["status"], "rescheduled")
+            self.assertEqual(moved["start_at"], f"{self.tomorrow}T17:00")
+
+    def test_lookup_and_escalate_ticket(self) -> None:
+        with db_session(self.db_path) as conn:
+            tk = lookup_ticket(conn, ticket_id="tk-1001")
+            self.assertEqual(tk["id"], "TK-1001")
+
+            esc = escalate_to_human(conn, caller_name="赵敏", phone="13500135678", reason="需要发票协助")
+            self.assertEqual(esc["status"], "escalated")
+            fetched = lookup_ticket(conn, ticket_id=esc["ticket_id"])
+            self.assertEqual(fetched["phone_masked"], "***5678")
+            self.assertEqual(fetched["note"], "需要发票协助")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,432 @@
+"""FastAPI application entrypoint and REST/WebSocket API routes for CallDesk."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from app.brain import DialogueBrain
+from app.config import STATIC_DIR, AppConfig, configure_logging, load_config, mask_phone
+from app.db import db_session, generate_id, init_db, load_settings, save_settings, utc_now_iso
+from app.models import (
+    APIError,
+    AppointmentCreateRequest,
+    AppointmentPatchRequest,
+    InterveneRequest,
+    OutboundCallRequest,
+    SettingsUpdateRequest,
+    SimulateCallRequest,
+    error_payload,
+)
+from app.tools import (
+    _fetch_day_appointments,
+    _has_conflict,
+    _parse_hhmm,
+    _row_to_appointment,
+    book_appointment,
+    cancel_appointment,
+    check_availability,
+    lookup_ticket,
+    normalize_start_at,
+    resolve_service,
+)
+from app.twilio_relay import (
+    dispatch_outbound_call,
+    ensure_call_record,
+    handle_relay_websocket,
+    handle_twilio_voice_webhook,
+    record_brain_turn,
+    sanitize_phone_fields,
+)
+
+logger = configure_logging()
+
+
+def create_app(config: Optional[AppConfig] = None) -> FastAPI:
+    """Create and configure the CallDesk FastAPI application."""
+    cfg = config or load_config()
+    init_db(cfg.db_path, seed=True)
+    brain = DialogueBrain(cfg)
+
+    application = FastAPI(
+        title="CallDesk — Voice AI Agent & Dispatch Console",
+        version="1.0.0",
+    )
+    application.state.config = cfg
+    application.state.brain = brain
+
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @application.exception_handler(APIError)
+    async def api_error_handler(_: Request, exc: APIError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content=error_payload(exc.code, exc.message))
+
+    @application.exception_handler(HTTPException)
+    async def http_error_handler(_: Request, exc: HTTPException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=error_payload(f"HTTP_{exc.status_code}", str(exc.detail)),
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+        messages = "; ".join(
+            f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg']}" for err in exc.errors()
+        )
+        return JSONResponse(
+            status_code=422,
+            content=error_payload("VALIDATION_ERROR", messages or "请求参数校验失败"),
+        )
+
+    @application.get("/", include_in_schema=False)
+    async def serve_index() -> Response:
+        index_path = Path(STATIC_DIR) / "index.html"
+        if not index_path.exists():
+            return JSONResponse(content={"message": "CallDesk API is running. Frontend pending."})
+        return FileResponse(str(index_path))
+
+    @application.get("/api/health")
+    async def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "mode": cfg.mode,
+            "brain": cfg.brain_mode,
+        }
+
+    @application.post("/twilio/voice")
+    async def twilio_voice(request: Request) -> Response:
+        return await handle_twilio_voice_webhook(request, cfg)
+
+    @application.websocket("/ws/relay")
+    async def ws_relay(websocket: WebSocket) -> None:
+        await handle_relay_websocket(websocket, cfg, brain)
+
+    @application.post("/api/calls/simulate")
+    async def simulate_call(payload: SimulateCallRequest) -> dict[str, Any]:
+        call_id = (payload.call_id or "").strip() or generate_id("CALL")
+        masked = mask_phone(payload.caller_phone)
+        t0 = time.monotonic()
+
+        with db_session(cfg.db_path) as conn:
+            ensure_call_record(
+                conn,
+                call_id=call_id,
+                caller_name=payload.caller_name.strip() or "访客",
+                phone_masked=masked,
+                direction="inbound",
+                mode=cfg.mode,
+            )
+            row = conn.execute("SELECT state_json FROM calls WHERE id = ?", (call_id,)).fetchone()
+            state = json.loads(row["state_json"]) if row and row["state_json"] else {}
+            turn_count = conn.execute(
+                "SELECT COUNT(*) FROM call_turns WHERE call_id = ? AND speaker = 'caller'",
+                (call_id,),
+            ).fetchone()[0]
+
+            res = brain.process_turn(
+                conn,
+                call_id=call_id,
+                utterance=payload.utterance.strip(),
+                state=state,
+                caller_name=payload.caller_name,
+                caller_phone=payload.caller_phone,
+                turn_index=turn_count + 1,
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            record_brain_turn(conn, call_id, payload.utterance.strip(), res, elapsed_ms)
+
+        return {
+            "call_id": call_id,
+            "reply": res["reply"],
+            "intent": res["intent"],
+            "tool_calls": sanitize_phone_fields(res["tool_calls"]),
+            "state": sanitize_phone_fields(res["state"]),
+            "should_end": res["should_end"],
+            "mode": cfg.mode,
+        }
+
+    @application.post("/api/calls/outbound")
+    async def outbound_call(payload: OutboundCallRequest) -> dict[str, Any]:
+        return await dispatch_outbound_call(
+            cfg,
+            to_number=payload.to,
+            purpose=payload.purpose,
+            appointment_id=payload.appointment_id,
+            custom_message=payload.message,
+        )
+
+    @application.post("/api/calls/{call_id}/intervene")
+    async def intervene_call(call_id: str, payload: InterveneRequest) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
+            if not row:
+                raise APIError("CALL_NOT_FOUND", f"未找到通话记录 {call_id}", 404)
+            now_iso = utc_now_iso()
+            text = f"[{payload.agent_name} 人工接管] {payload.message.strip()}"
+            conn.execute(
+                """
+                INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+                VALUES (?, 'agent', ?, 'manual_takeover', '[]', ?)
+                """,
+                (call_id, text, now_iso),
+            )
+            new_outcome = payload.outcome or "escalated"
+            conn.execute(
+                "UPDATE calls SET outcome = ?, ended_at = ? WHERE id = ?",
+                (new_outcome, now_iso, call_id),
+            )
+        return {"call_id": call_id, "status": "intervened", "outcome": new_outcome, "message": text}
+
+    @application.get("/api/calls")
+    async def list_calls(
+        date: Optional[str] = Query(default=None),
+        outcome: Optional[str] = Query(default=None),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=100),
+    ) -> dict[str, Any]:
+        where: list[str] = []
+        params: list[Any] = []
+        if date and date.strip():
+            where.append("started_at LIKE ?")
+            params.append(f"{date.strip()}%")
+        if outcome and outcome.strip():
+            where.append("outcome = ?")
+            params.append(outcome.strip())
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+
+        with db_session(cfg.db_path) as conn:
+            total = conn.execute(f"SELECT COUNT(*) FROM calls {clause}", params).fetchone()[0]
+            offset = (page - 1) * page_size
+            rows = conn.execute(
+                f"SELECT * FROM calls {clause} ORDER BY started_at DESC LIMIT ? OFFSET ?",
+                [*params, page_size, offset],
+            ).fetchall()
+
+            items = []
+            for r in rows:
+                items.append(
+                    {
+                        "id": r["id"],
+                        "twilio_sid": r["twilio_sid"],
+                        "caller_name": r["caller_name"],
+                        "phone_masked": r["phone_masked"],
+                        "direction": r["direction"],
+                        "mode": r["mode"],
+                        "outcome": r["outcome"],
+                        "intent_sequence": json.loads(r["intent_sequence"] or "[]"),
+                        "tool_calls": sanitize_phone_fields(json.loads(r["tool_calls_json"] or "[]")),
+                        "started_at": r["started_at"],
+                        "ended_at": r["ended_at"],
+                        "duration_ms": int(r["duration_ms"] or 0),
+                    }
+                )
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+    @application.get("/api/calls/{call_id}")
+    async def get_call_detail(call_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
+            if not row:
+                raise APIError("CALL_NOT_FOUND", f"未找到通话记录 {call_id}", 404)
+            turn_rows = conn.execute(
+                "SELECT speaker, text, intent, tool_calls_json, ts FROM call_turns WHERE call_id = ? ORDER BY id ASC",
+                (call_id,),
+            ).fetchall()
+
+        turns = [
+            {
+                "speaker": t["speaker"],
+                "text": t["text"],
+                "intent": t["intent"],
+                "tool_calls": sanitize_phone_fields(json.loads(t["tool_calls_json"] or "[]")),
+                "ts": t["ts"],
+            }
+            for t in turn_rows
+        ]
+        return {
+            "id": row["id"],
+            "twilio_sid": row["twilio_sid"],
+            "caller_name": row["caller_name"],
+            "phone_masked": row["phone_masked"],
+            "direction": row["direction"],
+            "mode": row["mode"],
+            "outcome": row["outcome"],
+            "intent_sequence": json.loads(row["intent_sequence"] or "[]"),
+            "tool_calls": sanitize_phone_fields(json.loads(row["tool_calls_json"] or "[]")),
+            "state": sanitize_phone_fields(json.loads(row["state_json"] or "{}")),
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+            "duration_ms": int(row["duration_ms"] or 0),
+            "turns": turns,
+        }
+
+    @application.get("/api/availability")
+    async def availability(
+        date: str = Query(..., description="YYYY-MM-DD"),
+        service: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            return check_availability(conn, date_str=date, service=service)
+
+    @application.get("/api/appointments")
+    async def list_appointments(
+        date: Optional[str] = Query(default=None),
+        status: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        where: list[str] = []
+        params: list[Any] = []
+        if date and date.strip():
+            where.append("start_at LIKE ?")
+            params.append(f"{date.strip()}%")
+        if status and status.strip():
+            where.append("status = ?")
+            params.append(status.strip())
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+
+        with db_session(cfg.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM appointments {clause} ORDER BY start_at ASC",
+                params,
+            ).fetchall()
+            items = [_row_to_appointment(r) for r in rows]
+        return {"items": items, "total": len(items)}
+
+    @application.post("/api/appointments", status_code=201)
+    async def create_appointment(payload: AppointmentCreateRequest) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            return book_appointment(
+                conn,
+                customer_name=payload.customer_name,
+                phone=payload.phone,
+                service=payload.service,
+                start_at=payload.start_at,
+                duration_min=payload.duration_min,
+                notes=payload.notes,
+                idempotency_key=payload.idempotency_key,
+            )
+
+    @application.patch("/api/appointments/{appointment_id}")
+    async def update_appointment(appointment_id: str, payload: AppointmentPatchRequest) -> dict[str, Any]:
+        valid_statuses = {"booked", "rescheduled", "cancelled", "done"}
+        if payload.status is not None and payload.status not in valid_statuses:
+            raise APIError("INVALID_STATUS", f"不支持的状态: {payload.status}", 400)
+
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+            if not row:
+                raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约 {appointment_id}", 404)
+
+            settings = load_settings(conn)
+            new_service = row["service"]
+            new_duration = int(row["duration_min"])
+            if payload.service is not None:
+                new_service, resolved_dur = resolve_service(settings, payload.service)
+                if payload.duration_min is None:
+                    new_duration = resolved_dur
+            if payload.duration_min is not None:
+                new_duration = payload.duration_min
+
+            new_start_str = row["start_at"]
+            new_status = payload.status or row["status"]
+            if payload.start_at is not None:
+                new_dt = normalize_start_at(payload.start_at)
+                new_start_str = new_dt.strftime("%Y-%m-%dT%H:%M")
+                if payload.status is None and new_status == "booked":
+                    new_status = "rescheduled"
+
+            if new_status != "cancelled" and (payload.start_at is not None or payload.duration_min is not None):
+                dt = normalize_start_at(new_start_str)
+                open_t = _parse_hhmm(settings.get("open_time", "09:00"))
+                close_t = _parse_hhmm(settings.get("close_time", "18:00"))
+                from datetime import datetime, timedelta
+
+                if dt < datetime.combine(dt.date(), open_t) or (dt + timedelta(minutes=new_duration)) > datetime.combine(
+                    dt.date(), close_t
+                ):
+                    raise APIError("OUTSIDE_BUSINESS_HOURS", "预约时间超出营业时间", 400)
+                intervals = _fetch_day_appointments(conn, dt.date().isoformat(), exclude_id=appointment_id)
+                conflict_id = _has_conflict(intervals, dt, new_duration)
+                if conflict_id:
+                    raise APIError("SLOT_CONFLICT", f"时段冲突，已被 {conflict_id} 占用", 409)
+
+            now_iso = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE appointments
+                SET customer_name = ?, phone = ?, service = ?, start_at = ?,
+                    duration_min = ?, status = ?, notes = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    payload.customer_name.strip() if payload.customer_name else row["customer_name"],
+                    payload.phone.strip() if payload.phone is not None else row["phone"],
+                    new_service,
+                    new_start_str,
+                    new_duration,
+                    new_status,
+                    payload.notes.strip() if payload.notes is not None else row["notes"],
+                    now_iso,
+                    appointment_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+            return _row_to_appointment(updated)
+
+    @application.delete("/api/appointments/{appointment_id}")
+    async def delete_appointment(appointment_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            cancelled = cancel_appointment(conn, appointment_id=appointment_id)
+            cancelled["deleted"] = True
+            return cancelled
+
+    @application.get("/api/tickets")
+    async def list_tickets() -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            rows = conn.execute("SELECT * FROM tickets ORDER BY created_at DESC").fetchall()
+            items = [
+                {
+                    "id": r["id"],
+                    "customer_name": r["customer_name"],
+                    "phone_masked": r["phone_masked"],
+                    "issue": r["issue"],
+                    "status": r["status"],
+                    "eta": r["eta"],
+                    "note": r["note"],
+                    "call_id": r["call_id"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+        return {"items": items, "total": len(items)}
+
+    @application.get("/api/tickets/{ticket_id}")
+    async def get_ticket(ticket_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            return lookup_ticket(conn, ticket_id=ticket_id)
+
+    @application.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            return load_settings(conn)
+
+    @application.put("/api/settings")
+    async def update_settings(payload: SettingsUpdateRequest) -> dict[str, Any]:
+        data = payload.model_dump(exclude_none=True)
+        if "services" in data:
+            data["services"] = [s if isinstance(s, dict) else s.model_dump() for s in data["services"]]
+        with db_session(cfg.db_path) as conn:
+            return save_settings(conn, data)
+
+    return application
+
+
+app = create_app()

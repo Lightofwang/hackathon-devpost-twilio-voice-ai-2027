@@ -1,0 +1,445 @@
+"""Twilio ConversationRelay TwiML, WebSocket handler, and outbound call dispatch."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from typing import Any, Optional
+from xml.sax.saxutils import escape
+
+import httpx
+from fastapi import Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import Response
+
+from app.brain import DialogueBrain
+from app.config import AppConfig, mask_phone
+from app.db import db_session, generate_id, load_settings, utc_now_iso
+from app.models import APIError
+
+logger = logging.getLogger("calldesk.twilio")
+
+OUTCOME_BY_INTENT = {
+    "book": "booked",
+    "reschedule": "rescheduled",
+    "cancel": "cancelled",
+    "lookup_ticket": "ticket_lookup",
+    "business_hours": "info",
+    "escalate": "escalated",
+}
+
+
+def ensure_call_record(
+    conn: Any,
+    call_id: str,
+    caller_name: str,
+    phone_masked: str,
+    direction: str,
+    mode: str,
+    twilio_sid: str = "",
+) -> dict[str, Any]:
+    """Fetch existing call row or create a new one in SQLite."""
+    row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
+    if row:
+        return dict(row)
+    now_iso = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO calls (
+            id, twilio_sid, caller_name, phone_masked, direction, mode,
+            outcome, intent_sequence, tool_calls_json, state_json, started_at, duration_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', '[]', '[]', '{}', ?, 0)
+        """,
+        (call_id, twilio_sid, caller_name, phone_masked, direction, mode, now_iso),
+    )
+    row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
+    return dict(row)
+
+
+def sanitize_phone_fields(obj: Any) -> Any:
+    """Recursively mask any 'phone' fields in serialized tool calls or state payloads."""
+    if isinstance(obj, list):
+        return [sanitize_phone_fields(item) for item in obj]
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k == "phone" and isinstance(v, str) and v:
+                cleaned[k] = mask_phone(v)
+            else:
+                cleaned[k] = sanitize_phone_fields(v)
+        return cleaned
+    return obj
+
+
+def record_brain_turn(
+    conn: Any,
+    call_id: str,
+    utterance: str,
+    turn_result: dict[str, Any],
+    elapsed_ms: int,
+) -> None:
+    """Persist caller & agent turns and update call summary metadata."""
+    row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
+    if not row:
+        return
+    now_iso = utc_now_iso()
+    intent = turn_result["intent"]
+    tool_calls = sanitize_phone_fields(turn_result["tool_calls"])
+    state = turn_result["state"]
+
+    conn.execute(
+        """
+        INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+        VALUES (?, 'caller', ?, ?, '[]', ?)
+        """,
+        (call_id, utterance, intent, now_iso),
+    )
+    conn.execute(
+        """
+        INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+        VALUES (?, 'agent', ?, ?, ?, ?)
+        """,
+        (call_id, turn_result["reply"], intent, json.dumps(tool_calls, ensure_ascii=False), now_iso),
+    )
+
+    intents = json.loads(row["intent_sequence"] or "[]")
+    if intent and (not intents or intents[-1] != intent):
+        intents.append(intent)
+
+    all_tools = json.loads(row["tool_calls_json"] or "[]")
+    all_tools.extend(tool_calls)
+
+    new_outcome = row["outcome"]
+    if state.get("completed") and intent in OUTCOME_BY_INTENT:
+        new_outcome = OUTCOME_BY_INTENT[intent]
+    elif new_outcome == "in_progress" and intent == "fallback":
+        new_outcome = "fallback"
+
+    total_ms = int(row["duration_ms"] or 0) + max(1, elapsed_ms)
+    slots = state.get("slots", {})
+    caller_name = slots.get("customer_name") or row["caller_name"]
+    phone_masked = mask_phone(slots.get("phone")) if slots.get("phone") else row["phone_masked"]
+
+    conn.execute(
+        """
+        UPDATE calls
+        SET caller_name = ?, phone_masked = ?, outcome = ?,
+            intent_sequence = ?, tool_calls_json = ?, state_json = ?,
+            duration_ms = ?, ended_at = ?
+        WHERE id = ?
+        """,
+        (
+            caller_name,
+            phone_masked,
+            new_outcome,
+            json.dumps(intents, ensure_ascii=False),
+            json.dumps(all_tools, ensure_ascii=False),
+            json.dumps(state, ensure_ascii=False),
+            total_ms,
+            now_iso,
+            call_id,
+        ),
+    )
+
+
+def build_ws_url(request: Request, config: AppConfig) -> str:
+    """Resolve the ConversationRelay WebSocket URL pointing to wss://<host>/ws/relay."""
+    if config.public_base_url:
+        base = config.public_base_url
+        if base.startswith("https://"):
+            return "wss://" + base[len("https://") :] + "/ws/relay"
+        if base.startswith("http://"):
+            return "wss://" + base[len("http://") :] + "/ws/relay"
+        if base.startswith("wss://") or base.startswith("ws://"):
+            return base + "/ws/relay"
+        return f"wss://{base}/ws/relay"
+
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or "localhost:8000"
+    return f"wss://{host}/ws/relay"
+
+
+async def handle_twilio_voice_webhook(request: Request, config: AppConfig) -> Response:
+    """Handle POST /twilio/voice form webhook and return ConversationRelay TwiML."""
+    form = await request.form()
+    call_sid = str(form.get("CallSid") or generate_id("CA"))
+    caller_from = str(form.get("From") or "")
+    masked = mask_phone(caller_from)
+    ws_url = build_ws_url(request, config)
+
+    with db_session(config.db_path) as conn:
+        settings = load_settings(conn)
+        greeting = settings.get("templates", {}).get(
+            "greeting",
+            "您好，欢迎致电 CallDesk！请问有什么可以帮您？",
+        ).format(business_name=settings.get("business_name", "CallDesk"))
+        ensure_call_record(
+            conn,
+            call_id=f"CALL-{call_sid}",
+            caller_name=f"来电 {masked}",
+            phone_masked=masked,
+            direction="inbound",
+            mode=config.mode,
+            twilio_sid=call_sid,
+        )
+
+    logger.info("TwiML voice webhook CallSid=%s From=%s -> %s", call_sid, masked, ws_url)
+    twiml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<Response>\n"
+        "  <Connect>\n"
+        f'    <ConversationRelay url="{escape(ws_url)}" '
+        f'welcomeGreeting="{escape(greeting)}" '
+        'language="zh-CN" interruptible="true" />\n'
+        "  </Connect>\n"
+        "</Response>"
+    )
+    return Response(content=twiml, media_type="application/xml")
+
+
+async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain: DialogueBrain) -> None:
+    """Handle Twilio ConversationRelay WebSocket lifecycle and JSON events."""
+    await websocket.accept()
+    call_id = generate_id("CALL")
+    turn_index = 0
+    caller_phone = ""
+    prompt_buffer = ""
+
+    with db_session(config.db_path) as conn:
+        ensure_call_record(
+            conn,
+            call_id=call_id,
+            caller_name="语音来电",
+            phone_masked="****",
+            direction="inbound",
+            mode=config.mode,
+        )
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "text", "token": "请求格式无法解析，请重说一次。", "last": True})
+                continue
+
+            event_type = event.get("type")
+
+            if event_type == "setup":
+                call_sid = str(event.get("callSid") or "")
+                caller_phone = str(event.get("from") or "")
+                masked = mask_phone(caller_phone)
+                if call_sid:
+                    candidate_id = f"CALL-{call_sid}"
+                    with db_session(config.db_path) as conn:
+                        existing = conn.execute("SELECT id FROM calls WHERE id = ?", (candidate_id,)).fetchone()
+                        if existing:
+                            call_id = candidate_id
+                        else:
+                            conn.execute(
+                                "UPDATE calls SET twilio_sid = ?, phone_masked = ?, caller_name = ? WHERE id = ?",
+                                (call_sid, masked, f"来电 {masked}", call_id),
+                            )
+                logger.info("WS setup call_id=%s phone=%s", call_id, masked)
+
+            elif event_type == "interrupt":
+                interrupted_text = str(event.get("utteranceUntilInterrupt") or "")
+                prompt_buffer = ""
+                logger.info("WS interrupt call_id=%s snippet_len=%d", call_id, len(interrupted_text))
+                with db_session(config.db_path) as conn:
+                    conn.execute(
+                        "INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts) VALUES (?, 'system', ?, 'interrupt', '[]', ?)",
+                        (call_id, f"[barge-in interrupt] {interrupted_text}".strip(), utc_now_iso()),
+                    )
+
+            elif event_type == "dtmf":
+                digit = str(event.get("digit") or "")
+                dtmf_utterances = {
+                    "1": "我想预约",
+                    "2": "我想查询工单",
+                    "3": "请问你们营业时间是什么",
+                    "0": "我要转人工",
+                }
+                mapped = dtmf_utterances.get(digit, f"按键 {digit}")
+                turn_index += 1
+                t0 = time.monotonic()
+                with db_session(config.db_path) as conn:
+                    row = conn.execute("SELECT state_json FROM calls WHERE id = ?", (call_id,)).fetchone()
+                    state = json.loads(row["state_json"]) if row and row["state_json"] else {}
+                    res = brain.process_turn(
+                        conn,
+                        call_id=call_id,
+                        utterance=mapped,
+                        state=state,
+                        caller_phone=caller_phone,
+                        turn_index=turn_index,
+                    )
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    record_brain_turn(conn, call_id, f"[DTMF:{digit}] {mapped}", res, elapsed_ms)
+
+                await websocket.send_json({"type": "text", "token": res["reply"], "last": True})
+                if res.get("should_end"):
+                    await websocket.send_json(
+                        {"type": "end", "handoffData": json.dumps({"call_id": call_id, "intent": res["intent"]})}
+                    )
+
+            elif event_type == "prompt":
+                chunk = str(event.get("voicePrompt") or "")
+                is_last = event.get("last", True)
+                prompt_buffer = f"{prompt_buffer} {chunk}".strip() if prompt_buffer else chunk
+                if not is_last:
+                    continue
+
+                utterance = prompt_buffer.strip()
+                prompt_buffer = ""
+                if not utterance:
+                    continue
+
+                turn_index += 1
+                t0 = time.monotonic()
+                with db_session(config.db_path) as conn:
+                    row = conn.execute("SELECT state_json, caller_name FROM calls WHERE id = ?", (call_id,)).fetchone()
+                    state = json.loads(row["state_json"]) if row and row["state_json"] else {}
+                    caller_name = row["caller_name"] if row else None
+                    res = brain.process_turn(
+                        conn,
+                        call_id=call_id,
+                        utterance=utterance,
+                        state=state,
+                        caller_name=caller_name,
+                        caller_phone=caller_phone,
+                        turn_index=turn_index,
+                    )
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    record_brain_turn(conn, call_id, utterance, res, elapsed_ms)
+
+                await websocket.send_json({"type": "text", "token": res["reply"], "last": True})
+                if res.get("should_end"):
+                    await websocket.send_json(
+                        {
+                            "type": "end",
+                            "handoffData": json.dumps(
+                                {"call_id": call_id, "intent": res["intent"], "tool_calls": res["tool_calls"]},
+                                ensure_ascii=False,
+                            ),
+                        }
+                    )
+
+            elif event_type == "error":
+                logger.warning("WS client error call_id=%s desc=%s", call_id, event.get("description"))
+
+    except WebSocketDisconnect:
+        logger.info("WS disconnected call_id=%s", call_id)
+        with db_session(config.db_path) as conn:
+            conn.execute(
+                "UPDATE calls SET ended_at = COALESCE(ended_at, ?) WHERE id = ?",
+                (utc_now_iso(), call_id),
+            )
+
+
+async def dispatch_outbound_call(
+    config: AppConfig,
+    to_number: str,
+    purpose: str = "appointment_reminder",
+    appointment_id: Optional[str] = None,
+    custom_message: Optional[str] = None,
+) -> dict[str, Any]:
+    """Trigger an outbound call via Twilio REST API when configured, else simulate locally."""
+    to_clean = to_number.strip()
+    if not to_clean:
+        raise APIError("INVALID_PHONE", "目标号码不能为空", 400)
+
+    masked = mask_phone(to_clean)
+    call_id = generate_id("CALL")
+
+    with db_session(config.db_path) as conn:
+        appt_info = ""
+        customer_name = "客户"
+        if appointment_id:
+            appt = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id.strip(),)).fetchone()
+            if appt:
+                customer_name = appt["customer_name"]
+                appt_info = f"您在 {appt['start_at']} 预约的 {appt['service']}（单号 {appt['id']}）"
+
+        reminder_text = custom_message or (
+            f"您好 {customer_name}，这里是 CallDesk 智能语音回访：{appt_info or '提醒您留意近期预约安排'}。"
+            "如需改期或取消，请直接回复或回拨本号码。"
+        )
+
+        if config.twilio_configured:
+            twiml_payload = (
+                f'<Response><Say language="zh-CN">{escape(reminder_text)}</Say></Response>'
+            )
+            url = f"https://api.twilio.com/2010-04-01/Accounts/{config.twilio_account_sid}/Calls.json"
+            try:
+                async with httpx.AsyncClient(timeout=12.0) as client:
+                    resp = await client.post(
+                        url,
+                        auth=(config.twilio_account_sid, config.twilio_auth_token),
+                        data={
+                            "To": to_clean,
+                            "From": config.twilio_phone_number,
+                            "Twiml": twiml_payload,
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    twilio_sid = data.get("sid", "")
+            except Exception as exc:
+                logger.error("Twilio outbound call failed to=%s error=%s", masked, exc)
+                raise APIError("TWILIO_OUTBOUND_FAILED", f"Twilio 外呼调用失败: {exc}", 502) from exc
+
+            now_iso = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO calls (
+                    id, twilio_sid, caller_name, phone_masked, direction, mode, outcome,
+                    intent_sequence, tool_calls_json, state_json, started_at, ended_at, duration_ms
+                ) VALUES (?, ?, ?, ?, 'outbound', 'twilio', 'outbound_queued', ?, '[]', '{}', ?, ?, 120)
+                """,
+                (call_id, twilio_sid, customer_name, masked, json.dumps([purpose]), now_iso, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+                VALUES (?, 'agent', ?, ?, '[]', ?)
+                """,
+                (call_id, reminder_text, purpose, now_iso),
+            )
+            return {
+                "call_id": call_id,
+                "status": "queued",
+                "mode": "twilio",
+                "twilio_sid": twilio_sid,
+                "to_masked": masked,
+                "purpose": purpose,
+                "message": reminder_text,
+            }
+
+        # Zero-key local simulation mode
+        now_iso = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO calls (
+                id, twilio_sid, caller_name, phone_masked, direction, mode, outcome,
+                intent_sequence, tool_calls_json, state_json, started_at, ended_at, duration_ms
+            ) VALUES (?, '', ?, ?, 'outbound', 'local', 'outbound_simulated', ?, '[]', '{}', ?, ?, 85)
+            """,
+            (call_id, customer_name, masked, json.dumps([purpose]), now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+            VALUES (?, 'agent', ?, ?, '[]', ?)
+            """,
+            (call_id, reminder_text, purpose, now_iso),
+        )
+        logger.info("Simulated outbound call_id=%s to=%s purpose=%s", call_id, masked, purpose)
+        return {
+            "call_id": call_id,
+            "status": "simulated",
+            "mode": "local",
+            "to_masked": masked,
+            "purpose": purpose,
+            "message": reminder_text,
+        }

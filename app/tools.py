@@ -1,0 +1,506 @@
+"""Business tool layer backed by SQLite with idempotency and conflict detection."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date, datetime, time, timedelta
+from typing import Any, Optional
+
+from app.config import mask_phone
+from app.db import generate_id, load_settings, local_now, utc_now_iso
+from app.models import APIError
+
+ACTIVE_STATUSES = ("booked", "rescheduled", "done")
+
+
+def _parse_hhmm(value: str) -> time:
+    try:
+        parts = value.strip().split(":")
+        return time(int(parts[0]), int(parts[1]))
+    except Exception as exc:
+        raise APIError("INVALID_TIME", f"无效时间格式: {value}", 400) from exc
+
+
+def normalize_date_str(date_str: str) -> date:
+    try:
+        return datetime.strptime(date_str.strip()[:10], "%Y-%m-%d").date()
+    except Exception as exc:
+        raise APIError("INVALID_DATE", f"无效日期格式，请使用 YYYY-MM-DD: {date_str}", 400) from exc
+
+
+def normalize_start_at(start_at: str) -> datetime:
+    cleaned = start_at.strip().replace(" ", "T")
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(cleaned[: len("2026-01-01T00:00:00")], fmt)
+        except ValueError:
+            continue
+    raise APIError("INVALID_DATETIME", f"无效时间格式，请使用 YYYY-MM-DDTHH:MM: {start_at}", 400)
+
+
+def resolve_service(settings: dict[str, Any], service_name: Optional[str]) -> tuple[str, int]:
+    """Resolve a service name or alias to (canonical_name, duration_min)."""
+    services = settings.get("services") or []
+    if not service_name:
+        if services:
+            first = services[0]
+            return str(first["name"]), int(first.get("duration_min", 30))
+        return "常规服务", 30
+
+    needle = service_name.strip().lower()
+    for svc in services:
+        name = str(svc["name"])
+        aliases = [str(a).lower() for a in svc.get("aliases", [])]
+        if needle == name.lower() or needle in aliases or name.lower() in needle:
+            return name, int(svc.get("duration_min", 30))
+        for alias in aliases:
+            if alias and alias in needle:
+                return name, int(svc.get("duration_min", 30))
+    return service_name.strip(), 30
+
+
+def _get_idempotent_result(conn: sqlite3.Connection, tool_name: str, key: Optional[str]) -> Optional[dict[str, Any]]:
+    if not key:
+        return None
+    row = conn.execute(
+        "SELECT tool_name, result_json FROM idempotency_keys WHERE key = ?",
+        (key,),
+    ).fetchone()
+    if not row:
+        return None
+    if row["tool_name"] != tool_name:
+        raise APIError("IDEMPOTENCY_CONFLICT", f"幂等键 {key} 已被其他工具占用", 409)
+    cached = json.loads(row["result_json"])
+    if isinstance(cached, dict):
+        cached["idempotent_replay"] = True
+    return cached
+
+
+def _save_idempotent_result(conn: sqlite3.Connection, tool_name: str, key: Optional[str], result: dict[str, Any]) -> None:
+    if not key:
+        return
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO idempotency_keys (key, tool_name, result_json, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (key, tool_name, json.dumps(result, ensure_ascii=False), utc_now_iso()),
+    )
+
+
+def _fetch_day_appointments(
+    conn: sqlite3.Connection, day_str: str, exclude_id: Optional[str] = None
+) -> list[tuple[datetime, datetime, str]]:
+    rows = conn.execute(
+        """
+        SELECT id, start_at, duration_min
+        FROM appointments
+        WHERE start_at LIKE ? AND status IN ('booked', 'rescheduled', 'done')
+        """,
+        (f"{day_str}%",),
+    ).fetchall()
+    intervals: list[tuple[datetime, datetime, str]] = []
+    for row in rows:
+        if exclude_id and row["id"] == exclude_id:
+            continue
+        start_dt = normalize_start_at(row["start_at"])
+        end_dt = start_dt + timedelta(minutes=int(row["duration_min"]))
+        intervals.append((start_dt, end_dt, row["id"]))
+    return intervals
+
+
+def _has_conflict(
+    intervals: list[tuple[datetime, datetime, str]], start_dt: datetime, duration_min: int
+) -> Optional[str]:
+    end_dt = start_dt + timedelta(minutes=duration_min)
+    for existing_start, existing_end, existing_id in intervals:
+        if start_dt < existing_end and existing_start < end_dt:
+            return existing_id
+    return None
+
+
+def _row_to_appointment(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "customer_name": row["customer_name"],
+        "phone": row["phone"],
+        "phone_masked": mask_phone(row["phone"]),
+        "service": row["service"],
+        "start_at": row["start_at"],
+        "duration_min": int(row["duration_min"]),
+        "status": row["status"],
+        "notes": row["notes"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def check_availability(
+    conn: sqlite3.Connection,
+    date_str: str,
+    service: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Calculate open and busy slots for a given date and optional service."""
+    cached = _get_idempotent_result(conn, "check_availability", idempotency_key)
+    if cached is not None:
+        return cached
+
+    target_date = normalize_date_str(date_str)
+    settings = load_settings(conn)
+    canonical_service, duration_min = resolve_service(settings, service)
+
+    work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
+    if target_date.isoweekday() not in work_days:
+        result = {
+            "date": target_date.isoformat(),
+            "service": canonical_service,
+            "duration_min": duration_min,
+            "slots": [],
+            "closed": True,
+        }
+        _save_idempotent_result(conn, "check_availability", idempotency_key, result)
+        return result
+
+    open_t = _parse_hhmm(settings.get("open_time", "09:00"))
+    close_t = _parse_hhmm(settings.get("close_time", "18:00"))
+    step_min = max(5, int(settings.get("slot_step_min", 30)))
+    lead_min = max(0, int(settings.get("lead_time_min", 30)))
+
+    day_start = datetime.combine(target_date, open_t)
+    day_end = datetime.combine(target_date, close_t)
+    now_dt = local_now()
+    earliest_allowed = now_dt + timedelta(minutes=lead_min)
+    intervals = _fetch_day_appointments(conn, target_date.isoformat())
+
+    slots: list[dict[str, Any]] = []
+    cursor = day_start
+    while cursor + timedelta(minutes=duration_min) <= day_end:
+        conflict_id = _has_conflict(intervals, cursor, duration_min)
+        available = conflict_id is None
+        reason = None
+        if conflict_id is not None:
+            reason = "booked"
+        elif target_date < now_dt.date():
+            available = False
+            reason = "past_date"
+        elif target_date == now_dt.date() and cursor < earliest_allowed:
+            available = False
+            reason = "lead_time"
+
+        slot_item: dict[str, Any] = {
+            "start_at": cursor.strftime("%Y-%m-%dT%H:%M"),
+            "available": available,
+        }
+        if reason:
+            slot_item["reason"] = reason
+        slots.append(slot_item)
+        cursor += timedelta(minutes=step_min)
+
+    result = {
+        "date": target_date.isoformat(),
+        "service": canonical_service,
+        "duration_min": duration_min,
+        "slots": slots,
+        "closed": False,
+    }
+    _save_idempotent_result(conn, "check_availability", idempotency_key, result)
+    return result
+
+
+def book_appointment(
+    conn: sqlite3.Connection,
+    customer_name: str,
+    phone: str,
+    service: str,
+    start_at: str,
+    duration_min: Optional[int] = None,
+    notes: str = "",
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Book an appointment after checking business rules, conflicts, and idempotency."""
+    cached = _get_idempotent_result(conn, "book_appointment", idempotency_key)
+    if cached is not None:
+        return cached
+
+    if not customer_name or not customer_name.strip():
+        raise APIError("INVALID_CUSTOMER", "预约人姓名不能为空", 400)
+
+    settings = load_settings(conn)
+    canonical_service, default_dur = resolve_service(settings, service)
+    actual_duration = int(duration_min) if duration_min else default_dur
+
+    start_dt = normalize_start_at(start_at)
+    end_dt = start_dt + timedelta(minutes=actual_duration)
+    work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
+    if start_dt.isoweekday() not in work_days:
+        raise APIError("OUTSIDE_BUSINESS_HOURS", f"{start_dt.date().isoformat()} 非营业日", 400)
+
+    open_t = _parse_hhmm(settings.get("open_time", "09:00"))
+    close_t = _parse_hhmm(settings.get("close_time", "18:00"))
+    day_open = datetime.combine(start_dt.date(), open_t)
+    day_close = datetime.combine(start_dt.date(), close_t)
+    if start_dt < day_open or end_dt > day_close:
+        raise APIError(
+            "OUTSIDE_BUSINESS_HOURS",
+            f"所选时段超出营业时间（{settings.get('open_time')} - {settings.get('close_time')}）",
+            400,
+        )
+
+    day_str = start_dt.date().isoformat()
+    intervals = _fetch_day_appointments(conn, day_str)
+    conflict_id = _has_conflict(intervals, start_dt, actual_duration)
+    if conflict_id:
+        raise APIError(
+            "SLOT_CONFLICT",
+            f"时段 {start_dt.strftime('%Y-%m-%dT%H:%M')} 已被预约（冲突单号 {conflict_id}）",
+            409,
+        )
+
+    appt_id = generate_id("APT")
+    now_iso = utc_now_iso()
+    normalized_start = start_dt.strftime("%Y-%m-%dT%H:%M")
+    conn.execute(
+        """
+        INSERT INTO appointments (
+            id, customer_name, phone, service, start_at, duration_min, status, notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'booked', ?, ?, ?)
+        """,
+        (
+            appt_id,
+            customer_name.strip(),
+            (phone or "").strip(),
+            canonical_service,
+            normalized_start,
+            actual_duration,
+            (notes or "").strip(),
+            now_iso,
+            now_iso,
+        ),
+    )
+    row = conn.execute("SELECT * FROM appointments WHERE id = ?", (appt_id,)).fetchone()
+    result = _row_to_appointment(row)
+    _save_idempotent_result(conn, "book_appointment", idempotency_key, result)
+    return result
+
+
+def _find_target_appointment(
+    conn: sqlite3.Connection,
+    appointment_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+) -> sqlite3.Row:
+    if appointment_id:
+        row = conn.execute(
+            "SELECT * FROM appointments WHERE UPPER(id) = UPPER(?)",
+            (appointment_id.strip(),),
+        ).fetchone()
+        if not row:
+            raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约单号 {appointment_id}", 404)
+        return row
+
+    if phone and phone.strip():
+        row = conn.execute(
+            """
+            SELECT * FROM appointments
+            WHERE phone = ? AND status IN ('booked', 'rescheduled')
+            ORDER BY start_at DESC LIMIT 1
+            """,
+            (phone.strip(),),
+        ).fetchone()
+        if row:
+            return row
+
+    if customer_name and customer_name.strip():
+        row = conn.execute(
+            """
+            SELECT * FROM appointments
+            WHERE customer_name = ? AND status IN ('booked', 'rescheduled')
+            ORDER BY start_at DESC LIMIT 1
+            """,
+            (customer_name.strip(),),
+        ).fetchone()
+        if row:
+            return row
+
+    raise APIError("APPOINTMENT_NOT_FOUND", "未找到可操作的有效预约记录", 404)
+
+
+def reschedule_appointment(
+    conn: sqlite3.Connection,
+    new_start_at: str,
+    appointment_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Reschedule an existing active appointment to a new non-conflicting start time."""
+    cached = _get_idempotent_result(conn, "reschedule_appointment", idempotency_key)
+    if cached is not None:
+        return cached
+
+    row = _find_target_appointment(conn, appointment_id, customer_name, phone)
+    if row["status"] == "cancelled":
+        raise APIError("APPOINTMENT_CANCELLED", f"预约 {row['id']} 已取消，无法改期", 409)
+
+    settings = load_settings(conn)
+    new_dt = normalize_start_at(new_start_at)
+    duration_min = int(row["duration_min"])
+    end_dt = new_dt + timedelta(minutes=duration_min)
+
+    open_t = _parse_hhmm(settings.get("open_time", "09:00"))
+    close_t = _parse_hhmm(settings.get("close_time", "18:00"))
+    if new_dt < datetime.combine(new_dt.date(), open_t) or end_dt > datetime.combine(new_dt.date(), close_t):
+        raise APIError(
+            "OUTSIDE_BUSINESS_HOURS",
+            f"改期时间超出营业时间（{settings.get('open_time')} - {settings.get('close_time')}）",
+            400,
+        )
+
+    intervals = _fetch_day_appointments(conn, new_dt.date().isoformat(), exclude_id=row["id"])
+    conflict_id = _has_conflict(intervals, new_dt, duration_min)
+    if conflict_id:
+        raise APIError(
+            "SLOT_CONFLICT",
+            f"改期目标时段 {new_dt.strftime('%Y-%m-%dT%H:%M')} 已被预约（冲突单号 {conflict_id}）",
+            409,
+        )
+
+    now_iso = utc_now_iso()
+    normalized = new_dt.strftime("%Y-%m-%dT%H:%M")
+    conn.execute(
+        """
+        UPDATE appointments
+        SET start_at = ?, status = 'rescheduled', updated_at = ?
+        WHERE id = ?
+        """,
+        (normalized, now_iso, row["id"]),
+    )
+    updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
+    result = _row_to_appointment(updated)
+    _save_idempotent_result(conn, "reschedule_appointment", idempotency_key, result)
+    return result
+
+
+def cancel_appointment(
+    conn: sqlite3.Connection,
+    appointment_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Cancel an appointment, freeing its slot for future bookings."""
+    cached = _get_idempotent_result(conn, "cancel_appointment", idempotency_key)
+    if cached is not None:
+        return cached
+
+    row = _find_target_appointment(conn, appointment_id, customer_name, phone)
+    now_iso = utc_now_iso()
+    conn.execute(
+        "UPDATE appointments SET status = 'cancelled', updated_at = ? WHERE id = ?",
+        (now_iso, row["id"]),
+    )
+    updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
+    result = _row_to_appointment(updated)
+    _save_idempotent_result(conn, "cancel_appointment", idempotency_key, result)
+    return result
+
+
+def lookup_ticket(
+    conn: sqlite3.Connection,
+    ticket_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Look up a support/service ticket by ticket ID, phone, or customer name."""
+    cached = _get_idempotent_result(conn, "lookup_ticket", idempotency_key)
+    if cached is not None:
+        return cached
+
+    row = None
+    if ticket_id and ticket_id.strip():
+        row = conn.execute(
+            "SELECT * FROM tickets WHERE UPPER(id) = UPPER(?)",
+            (ticket_id.strip(),),
+        ).fetchone()
+    elif phone and phone.strip():
+        masked = mask_phone(phone)
+        row = conn.execute(
+            "SELECT * FROM tickets WHERE phone_masked = ? ORDER BY created_at DESC LIMIT 1",
+            (masked,),
+        ).fetchone()
+    elif customer_name and customer_name.strip():
+        row = conn.execute(
+            "SELECT * FROM tickets WHERE customer_name = ? ORDER BY created_at DESC LIMIT 1",
+            (customer_name.strip(),),
+        ).fetchone()
+
+    if not row:
+        raise APIError("TICKET_NOT_FOUND", f"未找到工单 {ticket_id or ''}".strip(), 404)
+
+    result = {
+        "id": row["id"],
+        "customer_name": row["customer_name"],
+        "phone_masked": row["phone_masked"],
+        "issue": row["issue"],
+        "status": row["status"],
+        "eta": row["eta"],
+        "note": row["note"],
+        "call_id": row["call_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    _save_idempotent_result(conn, "lookup_ticket", idempotency_key, result)
+    return result
+
+
+def escalate_to_human(
+    conn: sqlite3.Connection,
+    call_id: Optional[str] = None,
+    caller_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    reason: str = "来电者请求人工协助",
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create an escalated human follow-up ticket and record the reason."""
+    cached = _get_idempotent_result(conn, "escalate_to_human", idempotency_key)
+    if cached is not None:
+        return cached
+
+    ticket_id = generate_id("TK")
+    now_iso = utc_now_iso()
+    clean_reason = (reason or "来电者请求人工协助").strip()
+    masked = mask_phone(phone)
+    conn.execute(
+        """
+        INSERT INTO tickets (
+            id, customer_name, phone_masked, issue, status, eta, note, call_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'escalated', '15分钟内', ?, ?, ?, ?)
+        """,
+        (
+            ticket_id,
+            (caller_name or "匿名来电").strip(),
+            masked,
+            "语音通话转人工",
+            clean_reason,
+            (call_id or "").strip(),
+            now_iso,
+            now_iso,
+        ),
+    )
+    if call_id:
+        conn.execute(
+            "UPDATE calls SET outcome = 'escalated' WHERE id = ?",
+            (call_id,),
+        )
+    result = {
+        "ticket_id": ticket_id,
+        "status": "escalated",
+        "eta": "15分钟内",
+        "reason": clean_reason,
+        "note": clean_reason,
+    }
+    _save_idempotent_result(conn, "escalate_to_human", idempotency_key, result)
+    return result

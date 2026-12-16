@@ -1,0 +1,181 @@
+"""Integration tests for CallDesk REST API, TwiML webhook, and WebSocket relay."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import date, timedelta
+
+from fastapi.testclient import TestClient
+
+from app.config import AppConfig
+from app.main import create_app
+
+
+class TestCallDeskAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db_path = self.tmp.name
+        cfg = AppConfig(
+            db_path=self.db_path,
+            twilio_account_sid="",
+            twilio_auth_token="",
+            twilio_phone_number="",
+            llm_provider="",
+            llm_api_key="",
+            llm_model="",
+            public_base_url="",
+        )
+        self.app = create_app(cfg)
+        self.client = TestClient(self.app)
+        self.tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+    def tearDown(self) -> None:
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_health_and_frontend_root(self) -> None:
+        r = self.client.get("/api/health")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"status": "ok", "mode": "local", "brain": "rules"})
+
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("CallDesk", home.text)
+
+    def test_simulate_call_flow_and_phone_masking(self) -> None:
+        sim = self.client.post(
+            "/api/calls/simulate",
+            json={
+                "caller_name": "王小明",
+                "caller_phone": "13800138999",
+                "utterance": "我想预约明天下午三点剪头发",
+            },
+        )
+        self.assertEqual(sim.status_code, 200)
+        data = sim.json()
+        self.assertEqual(data["intent"], "book")
+        self.assertTrue(len(data["tool_calls"]) >= 2)
+        call_id = data["call_id"]
+
+        # Call list & detail mask phone number
+        calls = self.client.get("/api/calls").json()
+        self.assertGreaterEqual(calls["total"], 1)
+        detail = self.client.get(f"/api/calls/{call_id}").json()
+        self.assertEqual(detail["phone_masked"], "***8999")
+        self.assertNotIn("13800138999", str(detail))
+        self.assertEqual(len(detail["turns"]), 2)
+        self.assertEqual(detail["turns"][0]["speaker"], "caller")
+        self.assertEqual(detail["turns"][1]["speaker"], "agent")
+
+        # Manual takeover
+        intervene = self.client.post(
+            f"/api/calls/{call_id}/intervene",
+            json={"message": "店长已确认您的位置"},
+        )
+        self.assertEqual(intervene.status_code, 200)
+        detail2 = self.client.get(f"/api/calls/{call_id}").json()
+        self.assertEqual(len(detail2["turns"]), 3)
+
+    def test_appointments_crud_availability_and_errors(self) -> None:
+        avail = self.client.get(f"/api/availability?date={self.tomorrow}&service=剪发造型")
+        self.assertEqual(avail.status_code, 200)
+        self.assertTrue(len(avail.json()["slots"]) > 0)
+
+        created = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "林测试",
+                "phone": "13911112222",
+                "service": "剪发造型",
+                "start_at": f"{self.tomorrow}T14:00",
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        appt_id = created.json()["id"]
+
+        # Conflict returns unified error envelope
+        conflict = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "冲突客户",
+                "phone": "13911113333",
+                "service": "剪发造型",
+                "start_at": f"{self.tomorrow}T14:00",
+            },
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["error"]["code"], "SLOT_CONFLICT")
+
+        # Patch reschedule
+        patched = self.client.patch(
+            f"/api/appointments/{appt_id}",
+            json={"start_at": f"{self.tomorrow}T16:30"},
+        )
+        self.assertEqual(patched.status_code, 200)
+        self.assertEqual(patched.json()["status"], "rescheduled")
+
+        # Delete (cancel)
+        deleted = self.client.delete(f"/api/appointments/{appt_id}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json()["status"], "cancelled")
+
+    def test_tickets_settings_and_outbound(self) -> None:
+        tk = self.client.get("/api/tickets/TK-1001")
+        self.assertEqual(tk.status_code, 200)
+        self.assertEqual(tk.json()["id"], "TK-1001")
+
+        missing = self.client.get("/api/tickets/TK-9999")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["error"]["code"], "TICKET_NOT_FOUND")
+
+        put_res = self.client.put(
+            "/api/settings",
+            json={"business_name": "CallDesk 旗舰店", "open_time": "08:30", "close_time": "19:30"},
+        )
+        self.assertEqual(put_res.status_code, 200)
+        self.assertEqual(put_res.json()["business_name"], "CallDesk 旗舰店")
+
+        out = self.client.post(
+            "/api/calls/outbound",
+            json={"to": "+14155550199", "purpose": "appointment_reminder", "appointment_id": "APT-DEMO01"},
+        )
+        self.assertEqual(out.status_code, 200)
+        self.assertEqual(out.json()["status"], "simulated")
+        self.assertEqual(out.json()["to_masked"], "***0199")
+
+    def test_twiml_voice_and_websocket_relay(self) -> None:
+        twiml = self.client.post(
+            "/twilio/voice",
+            data={"CallSid": "CA1234567890", "From": "+14155551234", "To": "+14155559999"},
+            headers={"Host": "calldesk.example.com"},
+        )
+        self.assertEqual(twiml.status_code, 200)
+        self.assertIn("application/xml", twiml.headers["content-type"])
+        self.assertIn("<Connect>", twiml.text)
+        self.assertIn("<ConversationRelay", twiml.text)
+        self.assertIn("wss://calldesk.example.com/ws/relay", twiml.text)
+
+        with self.client.websocket_connect("/ws/relay") as ws:
+            ws.send_json({"type": "setup", "callSid": "CA1234567890", "from": "+14155551234"})
+            ws.send_json({"type": "prompt", "voicePrompt": "请问你们几点开门？", "lang": "zh-CN", "last": True})
+            msg1 = ws.receive_json()
+            self.assertEqual(msg1["type"], "text")
+            self.assertTrue(msg1["last"])
+            self.assertIn("09:00", msg1["token"])
+
+            # Test barge-in interrupt + DTMF + escalate end handoff
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "请问你们"})
+            ws.send_json({"type": "dtmf", "digit": "0"})
+            msg2 = ws.receive_json()
+            self.assertEqual(msg2["type"], "text")
+            self.assertIn("工单", msg2["token"])
+            msg3 = ws.receive_json()
+            self.assertEqual(msg3["type"], "end")
+            self.assertIn("handoffData", msg3)
+
+
+if __name__ == "__main__":
+    unittest.main()
