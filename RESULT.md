@@ -2,7 +2,7 @@
 
 ## 1. 构建内容概览
 
-在 `projects/devpost-twilio-voice-ai-2027/` 目录下完成了 **CallDesk — 语音预约与工单调度台** 的端到端全栈实现，默认零付费 API 密钥即可本地完整运行并支持通过环境变量无缝切换至真实 Twilio 与 LLM：
+在仓库根目录下完成了 **CallDesk — 语音预约与工单调度台** 的端到端全栈实现，默认零付费 API 密钥即可本地完整运行并支持通过环境变量无缝切换至真实 Twilio 与 LLM：
 
 - **后端 (`app/`)**：
   - [app/config.py](app/config.py)：环境变量配置加载、Twilio/LLM 凭据检测、电话号码后四位脱敏工具 `mask_phone`。
@@ -20,7 +20,6 @@
 ## 2. 如何运行
 
 ```bash
-cd projects/devpost-twilio-voice-ai-2027
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```

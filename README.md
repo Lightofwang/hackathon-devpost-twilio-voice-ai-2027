@@ -16,7 +16,6 @@
 ## 快速运行（零密钥本地模式）
 
 ```bash
-cd projects/devpost-twilio-voice-ai-2027
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
@@ -40,7 +39,6 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 ## 自动化测试
 
 ```bash
-cd projects/devpost-twilio-voice-ai-2027
 python3 -m unittest discover -s tests -v
 ```
 
