@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -14,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.brain import DialogueBrain
 from app.config import STATIC_DIR, AppConfig, configure_logging, load_config, mask_phone
-from app.db import db_session, generate_id, init_db, load_settings, save_settings, utc_now_iso
+from app.db import db_session, generate_id, init_db, load_settings, local_now, save_settings, utc_now_iso
 from app.models import (
     APIError,
     AppointmentCreateRequest,
@@ -47,6 +48,19 @@ from app.twilio_relay import (
 )
 
 logger = configure_logging()
+
+_RESOURCE_ID_PATTERNS: dict[str, re.Pattern[str]] = {
+    "call": re.compile(r"^(CALL-[A-Z0-9_-]+|CA[0-9a-fA-F]{6,})$"),
+    "appointment": re.compile(r"^APT-[A-Z0-9_-]+$", re.IGNORECASE),
+    "ticket": re.compile(r"^TK-[A-Z0-9_-]+$", re.IGNORECASE),
+}
+
+
+def _is_valid_resource_id(kind: str, value: str) -> bool:
+    """Check whether a path ID matches CallDesk's resource ID format."""
+    cleaned = (value or "").strip()
+    pattern = _RESOURCE_ID_PATTERNS.get(kind)
+    return bool(cleaned and pattern and pattern.fullmatch(cleaned))
 
 
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
@@ -168,6 +182,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         with db_session(cfg.db_path) as conn:
             row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
             if not row:
+                if not _is_valid_resource_id("call", call_id):
+                    raise APIError("INVALID_CALL_ID", f"通话 ID 格式无效: {call_id}", 400)
                 raise APIError("CALL_NOT_FOUND", f"未找到通话记录 {call_id}", 404)
             now_iso = utc_now_iso()
             text = f"[{payload.agent_name} 人工接管] {payload.message.strip()}"
@@ -235,6 +251,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         with db_session(cfg.db_path) as conn:
             row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
             if not row:
+                if not _is_valid_resource_id("call", call_id):
+                    raise APIError("INVALID_CALL_ID", f"通话 ID 格式无效: {call_id}", 400)
                 raise APIError("CALL_NOT_FOUND", f"未找到通话记录 {call_id}", 404)
             turn_rows = conn.execute(
                 "SELECT speaker, text, intent, tool_calls_json, ts FROM call_turns WHERE call_id = ? ORDER BY id ASC",
@@ -322,6 +340,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         with db_session(cfg.db_path) as conn:
             row = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
             if not row:
+                if not _is_valid_resource_id("appointment", appointment_id):
+                    raise APIError("INVALID_APPOINTMENT_ID", f"预约单号格式无效: {appointment_id}", 400)
                 raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约 {appointment_id}", 404)
 
             settings = load_settings(conn)
@@ -342,11 +362,27 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 if payload.status is None and new_status == "booked":
                     new_status = "rescheduled"
 
-            if new_status != "cancelled" and (payload.start_at is not None or payload.duration_min is not None):
+            duration_changed = new_duration != int(row["duration_min"])
+            if new_status != "cancelled" and (
+                payload.start_at is not None or payload.duration_min is not None or duration_changed
+            ):
                 dt = normalize_start_at(new_start_str)
+                from datetime import datetime, timedelta
+
+                if payload.start_at is not None:
+                    now_dt = local_now()
+                    lead_min = max(0, int(settings.get("lead_time_min", 30)))
+                    if dt.date() < now_dt.date():
+                        raise APIError("OUTSIDE_LEAD_TIME", "不能改期到过去的日期", 400)
+                    if dt < now_dt + timedelta(minutes=lead_min):
+                        raise APIError("OUTSIDE_LEAD_TIME", f"预约需至少提前 {lead_min} 分钟", 400)
+
+                work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
+                if dt.isoweekday() not in work_days:
+                    raise APIError("OUTSIDE_BUSINESS_HOURS", f"{dt.date().isoformat()} 非营业日", 400)
+
                 open_t = _parse_hhmm(settings.get("open_time", "09:00"))
                 close_t = _parse_hhmm(settings.get("close_time", "18:00"))
-                from datetime import datetime, timedelta
 
                 if dt < datetime.combine(dt.date(), open_t) or (dt + timedelta(minutes=new_duration)) > datetime.combine(
                     dt.date(), close_t
@@ -383,7 +419,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @application.delete("/api/appointments/{appointment_id}")
     async def delete_appointment(appointment_id: str) -> dict[str, Any]:
         with db_session(cfg.db_path) as conn:
-            cancelled = cancel_appointment(conn, appointment_id=appointment_id)
+            try:
+                cancelled = cancel_appointment(conn, appointment_id=appointment_id)
+            except APIError as exc:
+                if exc.code == "APPOINTMENT_NOT_FOUND" and not _is_valid_resource_id("appointment", appointment_id):
+                    raise APIError("INVALID_APPOINTMENT_ID", f"预约单号格式无效: {appointment_id}", 400) from exc
+                raise
             cancelled["deleted"] = True
             return cancelled
 
@@ -411,7 +452,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @application.get("/api/tickets/{ticket_id}")
     async def get_ticket(ticket_id: str) -> dict[str, Any]:
         with db_session(cfg.db_path) as conn:
-            return lookup_ticket(conn, ticket_id=ticket_id)
+            try:
+                return lookup_ticket(conn, ticket_id=ticket_id)
+            except APIError as exc:
+                if exc.code == "TICKET_NOT_FOUND" and not _is_valid_resource_id("ticket", ticket_id):
+                    raise APIError("INVALID_TICKET_ID", f"工单号格式无效: {ticket_id}", 400) from exc
+                raise
 
     @application.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
@@ -424,6 +470,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if "services" in data:
             data["services"] = [s if isinstance(s, dict) else s.model_dump() for s in data["services"]]
         with db_session(cfg.db_path) as conn:
+            current = load_settings(conn)
+            open_str = data.get("open_time", current.get("open_time", "09:00"))
+            close_str = data.get("close_time", current.get("close_time", "18:00"))
+            if _parse_hhmm(open_str) >= _parse_hhmm(close_str):
+                raise APIError("INVALID_BUSINESS_HOURS", "营业开始时间必须早于结束时间", 400)
             return save_settings(conn, data)
 
     return application

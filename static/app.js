@@ -1,9 +1,19 @@
 (() => {
+  function formatLocalDate(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
   const state = {
     activeCallId: null,
     settings: null,
     health: null,
-    selectedDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
+    callsPage: 1,
+    callsPageSize: 20,
+    callsTotal: 0,
+    selectedDate: formatLocalDate(new Date(Date.now() + 86400000)),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -200,6 +210,9 @@
         body: JSON.stringify({ message: msg }),
       });
       appendBubble("agent", res.message, new Date().toISOString());
+      $("callStatusPill").textContent = "已人工接管";
+      $("callStatusPill").className = "pill pill-warn";
+      $("intentBadge").textContent = "人工接管 (manual_takeover)";
       $("interveneInput").value = "";
       showToast("人工接管消息已记录");
     } catch (err) {
@@ -343,11 +356,11 @@
   $("calServiceSelect").addEventListener("change", loadCalendar);
   $("calDateInput").addEventListener("change", loadCalendar);
   $("calTodayBtn").addEventListener("click", () => {
-    $("calDateInput").value = new Date().toISOString().slice(0, 10);
+    $("calDateInput").value = formatLocalDate(new Date());
     loadCalendar();
   });
   $("calTomorrowBtn").addEventListener("click", () => {
-    $("calDateInput").value = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    $("calDateInput").value = formatLocalDate(new Date(Date.now() + 86400000));
     loadCalendar();
   });
 
@@ -374,14 +387,23 @@
   });
 
   // Logs & Tickets
-  async function loadCalls() {
+  async function loadCalls(page = state.callsPage) {
+    state.callsPage = Math.max(1, page);
     const params = new URLSearchParams();
     const d = $("logDateFilter").value;
     const o = $("logOutcomeFilter").value;
     if (d) params.set("date", d);
     if (o) params.set("outcome", o);
+    params.set("page", String(state.callsPage));
+    params.set("page_size", String(state.callsPageSize));
 
     const data = await api(`/api/calls?${params.toString()}`);
+    state.callsTotal = Number(data.total || 0);
+    const totalPages = Math.max(1, Math.ceil(state.callsTotal / state.callsPageSize));
+    $("callsPageInfo").textContent = `第 ${state.callsPage} / ${totalPages} 页 · 共 ${state.callsTotal} 条`;
+    $("callsPrevBtn").disabled = state.callsPage <= 1;
+    $("callsNextBtn").disabled = state.callsPage >= totalPages;
+
     const tbody = $("callsTableBody");
     if (!data.items.length) {
       tbody.innerHTML = '<tr><td colspan="8" class="muted">暂无匹配的通话记录</td></tr>';
@@ -443,12 +465,14 @@
 
   $("closeDrawerBtn").addEventListener("click", () => $("callDrawer").classList.add("hidden"));
   $("drawerBackdrop").addEventListener("click", () => $("callDrawer").classList.add("hidden"));
-  $("logRefreshBtn").addEventListener("click", loadCalls);
+  $("logRefreshBtn").addEventListener("click", () => loadCalls(1));
   $("logClearFilterBtn").addEventListener("click", () => {
     $("logDateFilter").value = "";
     $("logOutcomeFilter").value = "";
-    loadCalls();
+    loadCalls(1);
   });
+  $("callsPrevBtn").addEventListener("click", () => loadCalls(state.callsPage - 1));
+  $("callsNextBtn").addEventListener("click", () => loadCalls(state.callsPage + 1));
 
   async function loadTickets() {
     const res = await api("/api/tickets");

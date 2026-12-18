@@ -176,6 +176,100 @@ class TestCallDeskAPI(unittest.TestCase):
             self.assertEqual(msg3["type"], "end")
             self.assertIn("handoffData", msg3)
 
+    def test_ws_relay_play_and_send_digits(self) -> None:
+        put_res = self.client.put(
+            "/api/settings",
+            json={
+                "hold_audio_url": "https://cdn.example.com/hold.mp3",
+                "transfer_digits": "102#",
+            },
+        )
+        self.assertEqual(put_res.status_code, 200)
+
+        with self.client.websocket_connect("/ws/relay") as ws:
+            ws.send_json({"type": "setup", "callSid": "CA999999", "from": "+14155557777"})
+            ws.send_json({"type": "dtmf", "digit": "#"})
+            digits_msg = ws.receive_json()
+            self.assertEqual(digits_msg, {"type": "sendDigits", "digits": "#"})
+
+            ws.send_json({"type": "prompt", "voicePrompt": "请帮我转人工", "lang": "zh-CN", "last": True})
+            m_text = ws.receive_json()
+            m_play = ws.receive_json()
+            m_digits = ws.receive_json()
+            m_end = ws.receive_json()
+            self.assertEqual(m_text["type"], "text")
+            self.assertEqual(m_play["type"], "play")
+            self.assertEqual(m_play["source"], "https://cdn.example.com/hold.mp3")
+            self.assertEqual(m_digits, {"type": "sendDigits", "digits": "102#"})
+            self.assertEqual(m_end["type"], "end")
+
+    def test_patch_service_duration_conflict_and_settings_validation(self) -> None:
+        bad_settings = self.client.put(
+            "/api/settings",
+            json={"open_time": "18:00", "close_time": "09:00"},
+        )
+        self.assertEqual(bad_settings.status_code, 400)
+        self.assertEqual(bad_settings.json()["error"]["code"], "INVALID_BUSINESS_HOURS")
+
+        a1 = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "客户一",
+                "phone": "13800001111",
+                "service": "剪发造型",
+                "start_at": f"{self.tomorrow}T14:00",
+            },
+        )
+        self.assertEqual(a1.status_code, 201)
+        a2 = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "客户二",
+                "phone": "13800002222",
+                "service": "剪发造型",
+                "start_at": f"{self.tomorrow}T14:30",
+            },
+        )
+        self.assertEqual(a2.status_code, 201)
+
+        # Changing a1 service to 设备检修 (60 min) overlaps 14:30-15:00
+        conflict = self.client.patch(
+            f"/api/appointments/{a1.json()['id']}",
+            json={"service": "设备检修"},
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["error"]["code"], "SLOT_CONFLICT")
+
+        # Test pagination on /api/calls
+        self.client.post("/api/calls/simulate", json={"caller_name": "甲", "utterance": "营业时间"})
+        self.client.post("/api/calls/simulate", json={"caller_name": "乙", "utterance": "营业时间"})
+        p1 = self.client.get("/api/calls?page=1&page_size=2").json()
+        p2 = self.client.get("/api/calls?page=2&page_size=2").json()
+        self.assertEqual(len(p1["items"]), 2)
+        self.assertGreaterEqual(p1["total"], 3)
+        self.assertGreaterEqual(len(p2["items"]), 1)
+        self.assertNotEqual(p1["items"][0]["id"], p2["items"][0]["id"])
+
+    def test_invalid_vs_missing_resource_ids(self) -> None:
+        # Placeholder / malformed IDs return 400 INVALID_*_ID instead of 404
+        for method, path, code in [
+            ("GET", "/api/calls/{call_id}", "INVALID_CALL_ID"),
+            ("GET", "/api/calls/test", "INVALID_CALL_ID"),
+            ("PATCH", "/api/appointments/{id}", "INVALID_APPOINTMENT_ID"),
+            ("DELETE", "/api/appointments/{id}", "INVALID_APPOINTMENT_ID"),
+            ("GET", "/api/tickets/{ticket_id}", "INVALID_TICKET_ID"),
+        ]:
+            kwargs = {"json": {}} if method == "PATCH" else {}
+            res = self.client.request(method, path, **kwargs)
+            self.assertEqual(res.status_code, 400, f"{method} {path} returned {res.status_code}")
+            self.assertEqual(res.json()["error"]["code"], code)
+
+        # Valid-format nonexistent IDs still return 404 *_NOT_FOUND
+        self.assertEqual(self.client.get("/api/calls/CALL-9999").status_code, 404)
+        self.assertEqual(self.client.patch("/api/appointments/APT-9999", json={}).status_code, 404)
+        self.assertEqual(self.client.delete("/api/appointments/APT-9999").status_code, 404)
+        self.assertEqual(self.client.get("/api/tickets/TK-9999").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

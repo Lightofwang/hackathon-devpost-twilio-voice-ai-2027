@@ -118,6 +118,18 @@ class TestBusinessTools(unittest.TestCase):
             self.assertEqual(fetched["phone_masked"], "***5678")
             self.assertEqual(fetched["note"], "需要发票协助")
 
+    def test_past_date_and_lead_time_enforced_on_book_and_reschedule(self) -> None:
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        with db_session(self.db_path) as conn:
+            with self.assertRaises(APIError) as ctx:
+                book_appointment(conn, "过去客户", "13500135000", "剪发造型", f"{yesterday}T14:00")
+            self.assertEqual(ctx.exception.code, "OUTSIDE_LEAD_TIME")
+
+            appt = book_appointment(conn, "改期客户", "13500135001", "剪发造型", f"{self.tomorrow}T12:00")
+            with self.assertRaises(APIError) as ctx2:
+                reschedule_appointment(conn, appointment_id=appt["id"], new_start_at=f"{yesterday}T15:00")
+            self.assertEqual(ctx2.exception.code, "OUTSIDE_LEAD_TIME")
+
 
 if __name__ == "__main__":
     unittest.main()

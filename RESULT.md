@@ -30,6 +30,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ### 阶段验收记录
 - **Phase 1 验收**：启动 `uvicorn` 后，实测 `GET /api/health` 返回 `{"status":"ok","mode":"local","brain":"rules"}`，并依次通过 `curl` 完成 `GET /api/availability` 查空档 → `POST /api/appointments` 预约 → `DELETE /api/appointments/{id}` 取消释放、以及 `POST /api/calls/simulate` 与 `POST /api/calls/outbound` 链路。
-- **Phase 2 验收**：通过 HTTP 请求验证 `/`、`styles.css`、`app.js` 正常加载，校验 `app.js` 引用的 67 个 DOM ID 全部存在于 `index.html`，并端到端验证“模拟来电预约 → 预约日历可见 → 通话详情含逐轮记录 → 设置更新生效”全流程。
+- **Phase 2 验收**：通过 HTTP 请求验证 `/`、`styles.css`、`app.js` 正常加载，校验 `app.js` 引用的 DOM ID 全部存在于 `index.html`，并端到端验证“模拟来电预约 → 预约日历可见 → 通话详情含逐轮记录 → 设置更新生效”全流程。
 - **Phase 3 自动化测试**：运行 `python3 -m unittest discover -s tests -v`（覆盖 [tests/test_brain.py](tests/test_brain.py)、[tests/test_tools.py](tests/test_tools.py)、[tests/test_api.py](tests/test_api.py)）：
-  - **测试结果**：`Ran 14 tests in 0.258s — OK`（14/14 全部通过，0 失败，0 跳过）。
+  - **测试结果**：`Ran 19 tests in 0.386s — OK`（19/19 全部通过，0 失败，0 跳过）。
+- **Retrofit 覆盖率审计与对照实验验收**：
+  - 完成全量 Spec 审计并修复局部缺口（ConversationRelay `play`/`sendDigits` 指令、LLM fenced-JSON 解析与槽位合并、中文紧邻 ISO 日期与裸姓名追问、`book`/`reschedule`/`PATCH`/`settings` 一致性校验、资源路径 ID 格式 400 校验（`GET /api/calls/{call_id}`、`PATCH`/`DELETE /api/appointments/{id}`、`GET /api/tickets/{ticket_id}` 对占位符或非法 ID 返回 `400 INVALID_*_ID`，对合法格式但不存在的 ID 保持 `404`）、通话记录前端分页、以及 `run.json` 启动清单），[COVERAGE.md](COVERAGE.md) 剩余不完整项为 **0**。
+  - 运行 `python3 experiment.py` 完成 24 场景对照实验：CallDesk 端到端完成率 **21/24 (87.5%)** vs. 基线 **13/24 (54.2%)**，多轮保持率 **100.0%** vs. **25.0%**，冲突/幂等违规 **0** vs. **6**，PII 泄露 **0** vs. **3**，外部费用 **$0.00**（并如实披露 `S20`–`S22` 3 个复杂自然语言边界失败）。
+  - 验证通过 [run.json](run.json) 启动 `uvicorn app.main:app` 并健康检查 `/api/health` 返回 `200 OK`。

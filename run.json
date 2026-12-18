@@ -1,0 +1,16 @@
+{
+  "runtime": "python",
+  "requirements": "requirements.txt",
+  "prepare": [],
+  "start": [
+    "{python}",
+    "-m",
+    "uvicorn",
+    "app.main:app",
+    "--host",
+    "{host}",
+    "--port",
+    "{port}"
+  ],
+  "health_url": "/api/health"
+}

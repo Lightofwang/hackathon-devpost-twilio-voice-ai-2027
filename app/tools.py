@@ -233,6 +233,13 @@ def book_appointment(
 
     start_dt = normalize_start_at(start_at)
     end_dt = start_dt + timedelta(minutes=actual_duration)
+    now_dt = local_now()
+    lead_min = max(0, int(settings.get("lead_time_min", 30)))
+    if start_dt.date() < now_dt.date():
+        raise APIError("OUTSIDE_LEAD_TIME", "不能预约过去的日期", 400)
+    if start_dt < now_dt + timedelta(minutes=lead_min):
+        raise APIError("OUTSIDE_LEAD_TIME", f"预约需至少提前 {lead_min} 分钟", 400)
+
     work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
     if start_dt.isoweekday() not in work_days:
         raise APIError("OUTSIDE_BUSINESS_HOURS", f"{start_dt.date().isoformat()} 非营业日", 400)
@@ -348,6 +355,17 @@ def reschedule_appointment(
     new_dt = normalize_start_at(new_start_at)
     duration_min = int(row["duration_min"])
     end_dt = new_dt + timedelta(minutes=duration_min)
+
+    now_dt = local_now()
+    lead_min = max(0, int(settings.get("lead_time_min", 30)))
+    if new_dt.date() < now_dt.date():
+        raise APIError("OUTSIDE_LEAD_TIME", "不能改期到过去的日期", 400)
+    if new_dt < now_dt + timedelta(minutes=lead_min):
+        raise APIError("OUTSIDE_LEAD_TIME", f"改期时间需至少提前 {lead_min} 分钟", 400)
+
+    work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
+    if new_dt.isoweekday() not in work_days:
+        raise APIError("OUTSIDE_BUSINESS_HOURS", f"{new_dt.date().isoformat()} 非营业日", 400)
 
     open_t = _parse_hhmm(settings.get("open_time", "09:00"))
     close_t = _parse_hhmm(settings.get("close_time", "18:00"))

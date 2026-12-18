@@ -2,6 +2,21 @@
 
 面向小商家（诊所、维修、理发、咨询类门店）的 Twilio Voice AI 智能体与可视化调度台（Twilio Voice AI Hackathon · Track 1: The Voice AI Agent）。
 
+## 对照实验核心结果（[experiment.py](experiment.py)）
+
+在相同的 24 个预约/改期/取消/工单/重试/合规/异常测试场景（隔离 SQLite 数据库、零付费密钥本地模式）下，对比 **无状态单轮关键词基线（Stateless Baseline）** 与 **CallDesk（状态机 + 业务工具防护）**：
+
+| 指标 | Stateless Baseline | CallDesk (Rules + FSM) | 变化 / 说明 |
+| --- | --- | --- | --- |
+| 端到端任务完成率 | 13/24 (54.2%) | **21/24 (87.5%)** | **+33.3 pp** |
+| 多轮对话槽位保持率 | 1/4 (25.0%) | **4/4 (100.0%)** | 多轮追问/改期/姓名补全 |
+| 冲突/营业时间/幂等违规次数 | 6 | **0** | 零重复预约、零超营业时间 |
+| 原始手机号 PII 泄露次数 | 3 | **0** | 全链路脱敏为 `***XXXX` |
+| 单轮延迟（均值 / P95） | 0.341 ms / 0.615 ms | 0.584 ms / 1.046 ms | 均为本地毫秒级响应 |
+| 外部 LLM/API 费用 | $0.00 | **$0.00** | 零密钥默认；可选接付费 LLM |
+
+> **方法说明与诚实失败披露**：实验脚本 `python3 experiment.py` 直接调用仓库内真实 `DialogueBrain` 与 SQLite 工具层（非 mock），单轮延迟统计含本地 SQLite 读写。CallDesk 在 **3 个复杂超分布压力用例（`S20`–`S22`）** 上失败：单句多意图复合指令（`先取消再顺便约...`）、模糊非钟点表达（`傍晚下班后左右`）、否定星期约束（`除了周三以外的工作日`）——这清晰界定了零密钥规则引擎的能力边界，也是配置 `LLM_PROVIDER` / `LLM_API_KEY` 启用大模型解析的适用场景；本离线环境未运行真实付费 LLM 对比。详情与复现见 [JUDGES.md](JUDGES.md) 与 [COVERAGE.md](COVERAGE.md)。
+
 ## 功能亮点
 
 - **Twilio ConversationRelay 实时语音接入**：提供 `POST /twilio/voice` TwiML 入口与 `WS /ws/relay` WebSocket 处理器，支持 `setup`、`prompt`、`dtmf`、`interrupt`（barge-in 打断）与 `text` / `end` 指令返回。

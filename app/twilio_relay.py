@@ -196,6 +196,32 @@ async def handle_twilio_voice_webhook(request: Request, config: AppConfig) -> Re
     return Response(content=twiml, media_type="application/xml")
 
 
+async def _emit_relay_responses(websocket: WebSocket, call_id: str, res: dict[str, Any]) -> None:
+    """Emit ConversationRelay text, optional play/sendDigits, and optional end commands."""
+    await websocket.send_json({"type": "text", "token": res["reply"], "last": True})
+    if res.get("play_url"):
+        await websocket.send_json(
+            {
+                "type": "play",
+                "source": res["play_url"],
+                "loop": 1,
+                "interruptible": True,
+            }
+        )
+    if res.get("send_digits"):
+        await websocket.send_json({"type": "sendDigits", "digits": res["send_digits"]})
+    if res.get("should_end"):
+        await websocket.send_json(
+            {
+                "type": "end",
+                "handoffData": json.dumps(
+                    {"call_id": call_id, "intent": res["intent"], "tool_calls": res["tool_calls"]},
+                    ensure_ascii=False,
+                ),
+            }
+        )
+
+
 async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain: DialogueBrain) -> None:
     """Handle Twilio ConversationRelay WebSocket lifecycle and JSON events."""
     await websocket.accept()
@@ -260,6 +286,9 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                     "3": "请问你们营业时间是什么",
                     "0": "我要转人工",
                 }
+                if digit in ("#", "*"):
+                    await websocket.send_json({"type": "sendDigits", "digits": digit})
+                    continue
                 mapped = dtmf_utterances.get(digit, f"按键 {digit}")
                 turn_index += 1
                 t0 = time.monotonic()
@@ -277,11 +306,7 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     record_brain_turn(conn, call_id, f"[DTMF:{digit}] {mapped}", res, elapsed_ms)
 
-                await websocket.send_json({"type": "text", "token": res["reply"], "last": True})
-                if res.get("should_end"):
-                    await websocket.send_json(
-                        {"type": "end", "handoffData": json.dumps({"call_id": call_id, "intent": res["intent"]})}
-                    )
+                await _emit_relay_responses(websocket, call_id, res)
 
             elif event_type == "prompt":
                 chunk = str(event.get("voicePrompt") or "")
@@ -313,17 +338,7 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     record_brain_turn(conn, call_id, utterance, res, elapsed_ms)
 
-                await websocket.send_json({"type": "text", "token": res["reply"], "last": True})
-                if res.get("should_end"):
-                    await websocket.send_json(
-                        {
-                            "type": "end",
-                            "handoffData": json.dumps(
-                                {"call_id": call_id, "intent": res["intent"], "tool_calls": res["tool_calls"]},
-                                ensure_ascii=False,
-                            ),
-                        }
-                    )
+                await _emit_relay_responses(websocket, call_id, res)
 
             elif event_type == "error":
                 logger.warning("WS client error call_id=%s desc=%s", call_id, event.get("description"))

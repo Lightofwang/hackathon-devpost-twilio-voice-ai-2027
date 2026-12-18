@@ -78,7 +78,7 @@ def extract_date(text: str, today: Optional[date] = None) -> Optional[str]:
     base = today or local_now().date()
     lower = text.lower()
 
-    m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text)
+    m_iso = re.search(r"(?<!\d)(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?!\d)", text)
     if m_iso:
         try:
             d = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
@@ -261,8 +261,10 @@ def detect_intent(text: str, current_intent: Optional[str] = None) -> str:
     ) or any(k in lower for k in ("business hours", "opening hours", "what services", "price")):
         return "business_hours"
 
-    if any(k in text for k in ("预约", "预订", "约个", "约一下", "订位", "挂号", "空档", "有空吗")) or any(
-        k in lower for k in ("book", "appointment", "availability", "available slots")
+    if (
+        any(k in text for k in ("预约", "预订", "约个", "约一下", "想约", "订位", "挂号", "空档", "有空吗"))
+        or re.search(r"(?:^|[\s，,。])约(?:今天|明天|后天|大后天|下?周|星期|\d)", text)
+        or any(k in lower for k in ("book", "appointment", "availability", "available slots"))
     ):
         return "book"
 
@@ -291,6 +293,16 @@ def _format_open_slots(slots: list[dict[str, Any]], period_hint: Optional[str] =
     return "、".join(open_times[:limit])
 
 
+def _parse_llm_json(raw_text: str) -> dict[str, Any]:
+    """Strip optional markdown code fences and parse JSON object."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+    return data if isinstance(data, dict) else {}
+
+
 def _maybe_llm_extract(
     config: AppConfig, utterance: str, settings: dict[str, Any], state: dict[str, Any]
 ) -> Optional[dict[str, Any]]:
@@ -301,6 +313,7 @@ def _maybe_llm_extract(
     prompt = (
         "Extract intent and slots as strict JSON from the caller utterance. "
         "Allowed intents: book, reschedule, cancel, lookup_ticket, business_hours, escalate, fallback. "
+        "Optional slot keys: date (YYYY-MM-DD), time (HH:MM), service, customer_name, phone, ticket_id, appointment_id. "
         f"Known services: {[s['name'] for s in settings.get('services', [])]}. "
         f"Current state: {json.dumps(state, ensure_ascii=False)}. "
         f"Utterance: {utterance}"
@@ -321,7 +334,7 @@ def _maybe_llm_extract(
                 )
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
-                return json.loads(content)
+                return _parse_llm_json(content)
             if config.llm_provider == "anthropic":
                 model = config.llm_model or "claude-3-5-haiku-latest"
                 resp = client.post(
@@ -338,7 +351,7 @@ def _maybe_llm_extract(
                 )
                 resp.raise_for_status()
                 content = resp.json()["content"][0]["text"]
-                return json.loads(content)
+                return _parse_llm_json(content)
             if config.llm_provider == "gemini":
                 model = config.llm_model or "gemini-2.0-flash"
                 resp = client.post(
@@ -348,7 +361,7 @@ def _maybe_llm_extract(
                 )
                 resp.raise_for_status()
                 content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(content)
+                return _parse_llm_json(content)
     except Exception as exc:
         logger.warning("LLM provider '%s' unavailable (%s); falling back to rule engine.", config.llm_provider, exc)
     return None
@@ -401,12 +414,43 @@ class DialogueBrain:
         ids_phone = extract_ids_and_phone(utterance)
         found_name = extract_name(utterance)
 
-        # If we specifically asked for customer_name or phone on the prior turn, accept short answer
+        # If we specifically asked for customer_name or appointment_id on the prior turn, accept short bare-name answer
         awaiting = cur_state.get("awaiting_slot")
-        if awaiting == "customer_name" and not found_name:
+        if awaiting in ("customer_name", "appointment_id") and not found_name and not ids_phone["appointment_id"]:
             cleaned = utterance.strip(" ，。,.!！")
-            if 1 < len(cleaned) <= 16 and not any(ch.isdigit() for ch in cleaned):
+            if (
+                1 < len(cleaned) <= 16
+                and not any(ch.isdigit() for ch in cleaned)
+                and not any(kw in cleaned for kw in ("预约", "改期", "取消", "工单", "人工", "营业"))
+            ):
                 found_name = cleaned
+
+        # Merge optional LLM-extracted slots when regex extractors found nothing
+        if llm_hint:
+            if not found_date and isinstance(llm_hint.get("date"), str):
+                found_date = extract_date(llm_hint["date"]) or (
+                    llm_hint["date"].strip() if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", llm_hint["date"].strip()) else None
+                )
+            if not found_time and isinstance(llm_hint.get("time"), str):
+                t_hint = llm_hint["time"].strip()
+                if re.fullmatch(r"\d{2}:\d{2}", t_hint):
+                    found_time = t_hint
+                else:
+                    found_time, _ = extract_time(t_hint)
+            if not found_service and isinstance(llm_hint.get("service"), str):
+                found_service = extract_service(llm_hint["service"], settings)
+            if not found_name and isinstance(llm_hint.get("customer_name"), str) and llm_hint["customer_name"].strip():
+                found_name = llm_hint["customer_name"].strip()
+            if not ids_phone["phone"] and isinstance(llm_hint.get("phone"), str) and llm_hint["phone"].strip():
+                ids_phone["phone"] = llm_hint["phone"].strip()
+            if not ids_phone["ticket_id"] and isinstance(llm_hint.get("ticket_id"), str) and llm_hint["ticket_id"].strip():
+                ids_phone["ticket_id"] = llm_hint["ticket_id"].strip().upper()
+            if (
+                not ids_phone["appointment_id"]
+                and isinstance(llm_hint.get("appointment_id"), str)
+                and llm_hint["appointment_id"].strip()
+            ):
+                ids_phone["appointment_id"] = llm_hint["appointment_id"].strip().upper()
 
         if found_date:
             slots["date"] = found_date
@@ -433,6 +477,8 @@ class DialogueBrain:
         cur_state["intent"] = intent
         cur_state["awaiting_slot"] = None
         should_end = False
+        send_digits: Optional[str] = None
+        play_url: Optional[str] = None
         reply = ""
 
         logger.info(
@@ -458,6 +504,8 @@ class DialogueBrain:
             ).format(**res)
             cur_state["completed"] = True
             should_end = True
+            send_digits = str(settings.get("transfer_digits") or "").strip() or None
+            play_url = str(settings.get("hold_audio_url") or "").strip() or None
 
         elif intent == "business_hours":
             svc_desc = "、".join(f"{s['name']}({s['duration_min']}分钟)" for s in settings.get("services", []))
@@ -695,5 +743,7 @@ class DialogueBrain:
             "tool_calls": tool_calls,
             "state": cur_state,
             "should_end": should_end,
+            "send_digits": send_digits,
+            "play_url": play_url,
             "brain_mode": "rules" if not llm_hint else "llm",
         }

@@ -17,6 +17,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "slot_step_min": 30,
     "lead_time_min": 30,
     "work_days": [1, 2, 3, 4, 5, 6, 7],
+    "hold_audio_url": "",
+    "transfer_digits": "",
     "services": [
         {"name": "剪发造型", "aliases": ["剪头发", "剪发", "理发", "haircut"], "duration_min": 30, "price": 68},
         {"name": "深度洗护", "aliases": ["洗护", "洗头", "护理", "spa"], "duration_min": 45, "price": 98},

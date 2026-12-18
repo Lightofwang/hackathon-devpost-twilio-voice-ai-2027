@@ -71,6 +71,8 @@ class SettingsUpdateRequest(BaseModel):
     slot_step_min: Optional[int] = Field(default=None, ge=5, le=180)
     lead_time_min: Optional[int] = Field(default=None, ge=0, le=1440)
     work_days: Optional[list[int]] = Field(default=None)
+    hold_audio_url: Optional[str] = Field(default=None, max_length=300)
+    transfer_digits: Optional[str] = Field(default=None, max_length=16)
     services: Optional[list[ServiceItem]] = Field(default=None)
     templates: Optional[dict[str, str]] = Field(default=None)
 

@@ -42,6 +42,7 @@ class TestDialogueBrain(unittest.TestCase):
 
     def test_intent_detection_all_six_plus_fallback(self) -> None:
         self.assertEqual(detect_intent("我想预约明天下午三点剪头发"), "book")
+        self.assertEqual(detect_intent("约明天上午十点半洗头"), "book")
         self.assertEqual(detect_intent("帮我改到后天上午十点"), "reschedule")
         self.assertEqual(detect_intent("我要取消预约"), "cancel")
         self.assertEqual(detect_intent("查一下工单 TK-1001 的进度"), "lookup_ticket")
@@ -54,6 +55,7 @@ class TestDialogueBrain(unittest.TestCase):
         self.assertEqual(extract_date("明天下午三点", today=base), "2026-12-03")
         self.assertEqual(extract_date("后天", today=base), "2026-12-04")
         self.assertEqual(extract_date("2027-01-15", today=base), "2027-01-15")
+        self.assertEqual(extract_date("我想预约2027-01-15 14:00 剪头发", today=base), "2027-01-15")
         t1, p1 = extract_time("明天下午三点半")
         self.assertEqual(t1, "15:30")
         self.assertEqual(p1, "afternoon")
@@ -139,6 +141,59 @@ class TestDialogueBrain(unittest.TestCase):
                 )
                 self.assertEqual(res["intent"], "book")
                 self.assertTrue(res["state"]["completed"])
+
+    def test_cancel_bare_name_followup_and_llm_fenced_slot_merge(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        with db_session(self.db_path) as conn:
+            ensure_call_record(conn, "CALL-TEST04", "访客", "****", "inbound", "local")
+            r1 = self.brain.process_turn(conn, "CALL-TEST04", "我要取消预约", state={}, turn_index=1)
+            self.assertEqual(r1["intent"], "cancel")
+            self.assertEqual(r1["state"]["awaiting_slot"], "appointment_id")
+
+            # Bare name follow-up resolves seeded appointment APT-DEMO01 (林小雨)
+            r2 = self.brain.process_turn(conn, "CALL-TEST04", "林小雨", state=r1["state"], turn_index=2)
+            self.assertEqual(r2["intent"], "cancel")
+            self.assertTrue(r2["state"]["completed"])
+            self.assertIn("APT-DEMO01", r2["reply"])
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": f'```json\n{{"intent":"book","date":"{tomorrow}","time":"16:00","service":"剪发造型","customer_name":"陈测试"}}\n```'
+                            }
+                        }
+                    ]
+                }
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def post(self, *args, **kwargs):
+                return _FakeResp()
+
+        cfg_llm = _make_config(self.db_path, llm_provider="openai", llm_api_key="test-key")
+        brain_llm = DialogueBrain(cfg_llm)
+        with patch("app.brain.httpx.Client", _FakeClient):
+            with db_session(self.db_path) as conn:
+                ensure_call_record(conn, "CALL-TEST05", "访客", "****", "inbound", "local")
+                res = brain_llm.process_turn(conn, "CALL-TEST05", "我想找老样子那个服务", state={}, turn_index=1)
+                self.assertEqual(res["intent"], "book")
+                self.assertEqual(res["brain_mode"], "llm")
+                self.assertTrue(res["state"]["completed"])
+                self.assertIn(f"{tomorrow}T16:00", res["reply"])
 
 
 if __name__ == "__main__":
