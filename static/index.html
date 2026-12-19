@@ -58,8 +58,10 @@
             <div class="chip-group">
               <button class="chip" data-utterance="我想预约明天">我想预约明天</button>
               <button class="chip" data-utterance="我想预约明天下午三点剪头发">预约明天15:00剪发</button>
+              <button class="chip" data-utterance="我想预约明天上午十点半剪头发">冲突测试(明日10:30)</button>
               <button class="chip" data-utterance="改到后天下午四点">改到后天16:00</button>
               <button class="chip" data-utterance="取消我的预约">取消我的预约</button>
+              <button class="chip" data-utterance="先帮我取消APT-DEMO01再顺便约明天下午五点洗头">复合指令(取消+新约)</button>
               <button class="chip" data-utterance="查一下我的工单 TK-1001">查工单 TK-1001</button>
               <button class="chip" data-utterance="你们几点开门？有哪些服务？">营业时间与服务</button>
               <button class="chip chip-warn" data-utterance="我要转人工客服">转人工</button>
@@ -138,7 +140,7 @@
           </div>
 
           <div class="state-block">
-            <span class="section-label">当前识别意图</span>
+            <span class="section-label">当前识别意图 <span id="awaitingSlotBadge" class="hint-text"></span></span>
             <div id="intentBadge" class="intent-display">暂无</div>
           </div>
 
@@ -261,6 +263,25 @@
             </label>
             <button id="logRefreshBtn" class="btn btn-sm btn-primary">筛选</button>
             <button id="logClearFilterBtn" class="btn btn-sm btn-outline">重置</button>
+          </div>
+        </div>
+
+        <div id="logsKpiStrip" class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">筛选总通话</span>
+            <strong id="kpiTotalCalls" class="kpi-val">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">本页已预约</span>
+            <strong id="kpiBookedCalls" class="kpi-val kpi-green">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">本页转人工</span>
+            <strong id="kpiEscalatedCalls" class="kpi-val kpi-amber">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">平均响应耗时</span>
+            <strong id="kpiAvgLatency" class="kpi-val">0 ms</strong>
           </div>
         </div>
 

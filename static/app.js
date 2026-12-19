@@ -110,6 +110,8 @@
       fallback: "兜底引导 (fallback)",
     };
     $("intentBadge").textContent = intentLabels[res.intent] || res.intent || "暂无";
+    const awaiting = res.state?.awaiting_slot;
+    $("awaitingSlotBadge").textContent = awaiting ? `· 等待补充: ${awaiting}` : "";
 
     const pill = $("callStatusPill");
     if (res.should_end) {
@@ -181,6 +183,13 @@
     sendUtterance($("utteranceInput").value);
   });
 
+  $("utteranceInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendUtterance($("utteranceInput").value);
+    }
+  });
+
   document.querySelectorAll(".chip[data-utterance]").forEach((chip) => {
     chip.addEventListener("click", () => sendUtterance(chip.dataset.utterance));
   });
@@ -191,6 +200,7 @@
     $("callStatusPill").textContent = "待机";
     $("callStatusPill").className = "pill pill-idle";
     $("intentBadge").textContent = "暂无";
+    $("awaitingSlotBadge").textContent = "";
     $("slotsContainer").innerHTML = '<span class="muted">等待提取槽位...</span>';
     $("toolTraceList").innerHTML = '<span class="muted">暂无工具调用</span>';
     $("chatMessages").innerHTML = '<div class="empty-state">已开启全新模拟会话，请输入或点击快捷话术。</div>';
@@ -313,7 +323,8 @@
           <div class="appt-actions">
             ${
               a.status !== "cancelled"
-                ? `<button class="btn btn-sm btn-outline" data-done="${escapeHtml(a.id)}">完成</button>
+                ? `<button class="btn btn-sm btn-outline" data-remind="${escapeHtml(a.id)}" data-phone="${escapeHtml(a.phone || "")}">提醒外呼</button>
+                   <button class="btn btn-sm btn-outline" data-done="${escapeHtml(a.id)}">完成</button>
                    <button class="btn btn-sm btn-danger" data-cancel="${escapeHtml(a.id)}">取消</button>`
                 : ""
             }
@@ -329,6 +340,32 @@
           await api(`/api/appointments/${btn.dataset.cancel}`, { method: "DELETE" });
           showToast("已取消预约并释放时段");
           loadCalendar();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    list.querySelectorAll("[data-remind]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const apptId = btn.dataset.remind;
+        const phone = (btn.dataset.phone || "").trim();
+        if (!phone) {
+          $("outboundApptInput").value = apptId;
+          document.querySelector('.nav-btn[data-view="call-desk"]').click();
+          showToast(`请补充号码后发起 ${apptId} 提醒外呼`);
+          return;
+        }
+        try {
+          const res = await api("/api/calls/outbound", {
+            method: "POST",
+            body: JSON.stringify({
+              to: phone,
+              purpose: "appointment_reminder",
+              appointment_id: apptId,
+            }),
+          });
+          showToast(`已触发${res.status === "queued" ? "Twilio" : "模拟"}提醒外呼 · ${res.call_id}`);
         } catch (err) {
           showToast(err.message);
         }
@@ -399,6 +436,17 @@
 
     const data = await api(`/api/calls?${params.toString()}`);
     state.callsTotal = Number(data.total || 0);
+    const items = data.items || [];
+    const bookedCnt = items.filter((c) => c.outcome === "booked" || c.outcome === "rescheduled").length;
+    const escCnt = items.filter((c) => c.outcome === "escalated").length;
+    const avgMs = items.length
+      ? Math.round(items.reduce((acc, c) => acc + Number(c.duration_ms || 0), 0) / items.length)
+      : 0;
+    $("kpiTotalCalls").textContent = String(state.callsTotal);
+    $("kpiBookedCalls").textContent = String(bookedCnt);
+    $("kpiEscalatedCalls").textContent = String(escCnt);
+    $("kpiAvgLatency").textContent = `${avgMs} ms`;
+
     const totalPages = Math.max(1, Math.ceil(state.callsTotal / state.callsPageSize));
     $("callsPageInfo").textContent = `第 ${state.callsPage} / ${totalPages} 页 · 共 ${state.callsTotal} 条`;
     $("callsPrevBtn").disabled = state.callsPage <= 1;
