@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import os
 import time
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 from xml.sax.saxutils import escape
 
 import httpx
@@ -158,9 +162,35 @@ def build_ws_url(request: Request, config: AppConfig) -> str:
     return f"wss://{host}/ws/relay"
 
 
+def compute_twilio_signature(url: str, params: Mapping[str, Any], auth_token: str) -> str:
+    """Compute Twilio X-Twilio-Signature (HMAC-SHA1 base64 of URL + sorted params)."""
+    payload = url + "".join(f"{k}{params[k]}" for k in sorted(params.keys()))
+    digest = hmac.new(auth_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha1).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def verify_twilio_signature(url: str, params: Mapping[str, Any], signature: str, auth_token: str) -> bool:
+    """Constant-time verification of Twilio X-Twilio-Signature."""
+    if not signature or not auth_token:
+        return False
+    expected = compute_twilio_signature(url, params, auth_token)
+    return hmac.compare_digest(expected, signature.strip())
+
+
 async def handle_twilio_voice_webhook(request: Request, config: AppConfig) -> Response:
     """Handle POST /twilio/voice form webhook and return ConversationRelay TwiML."""
     form = await request.form()
+    sig_header = request.headers.get("x-twilio-signature", "")
+    enforce_sig = os.environ.get("TWILIO_VALIDATE_SIGNATURE", "").strip().lower() in ("1", "true", "yes")
+    if config.twilio_configured and (sig_header or enforce_sig):
+        req_url = (
+            f"{config.public_base_url}{request.url.path}"
+            if config.public_base_url
+            else str(request.url)
+        )
+        if not verify_twilio_signature(req_url, dict(form), sig_header, config.twilio_auth_token):
+            raise APIError("INVALID_TWILIO_SIGNATURE", "Twilio 请求签名校验失败", 403)
+
     call_sid = str(form.get("CallSid") or generate_id("CA"))
     caller_from = str(form.get("From") or "")
     masked = mask_phone(caller_from)
@@ -254,17 +284,22 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
             if event_type == "setup":
                 call_sid = str(event.get("callSid") or "")
                 caller_phone = str(event.get("from") or "")
+                custom_params = event.get("customParameters") if isinstance(event.get("customParameters"), dict) else {}
+                param_name = str(custom_params.get("callerName") or "").strip()
                 masked = mask_phone(caller_phone)
+                display_name = param_name or f"来电 {masked}"
                 if call_sid:
                     candidate_id = f"CALL-{call_sid}"
                     with db_session(config.db_path) as conn:
                         existing = conn.execute("SELECT id FROM calls WHERE id = ?", (candidate_id,)).fetchone()
                         if existing:
                             call_id = candidate_id
+                            if param_name:
+                                conn.execute("UPDATE calls SET caller_name = ? WHERE id = ?", (param_name, call_id))
                         else:
                             conn.execute(
                                 "UPDATE calls SET twilio_sid = ?, phone_masked = ?, caller_name = ? WHERE id = ?",
-                                (call_sid, masked, f"来电 {masked}", call_id),
+                                (call_sid, masked, display_name, call_id),
                             )
                 logger.info("WS setup call_id=%s phone=%s", call_id, masked)
 
@@ -284,6 +319,8 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                     "1": "我想预约",
                     "2": "我想查询工单",
                     "3": "请问你们营业时间是什么",
+                    "4": "我要取消预约",
+                    "5": "我想改期",
                     "0": "我要转人工",
                 }
                 if digit in ("#", "*"):
@@ -370,11 +407,15 @@ async def dispatch_outbound_call(
     with db_session(config.db_path) as conn:
         appt_info = ""
         customer_name = "客户"
-        if appointment_id:
-            appt = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id.strip(),)).fetchone()
-            if appt:
-                customer_name = appt["customer_name"]
-                appt_info = f"您在 {appt['start_at']} 预约的 {appt['service']}（单号 {appt['id']}）"
+        if appointment_id and appointment_id.strip():
+            appt = conn.execute(
+                "SELECT * FROM appointments WHERE UPPER(id) = UPPER(?)",
+                (appointment_id.strip(),),
+            ).fetchone()
+            if not appt:
+                raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约单号 {appointment_id}", 404)
+            customer_name = appt["customer_name"]
+            appt_info = f"您在 {appt['start_at']} 预约的 {appt['service']}（单号 {appt['id']}）"
 
         reminder_text = custom_message or (
             f"您好 {customer_name}，这里是 CallDesk 智能语音回访：{appt_info or '提醒您留意近期预约安排'}。"

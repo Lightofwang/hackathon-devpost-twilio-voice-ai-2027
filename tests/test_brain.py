@@ -62,6 +62,21 @@ class TestDialogueBrain(unittest.TestCase):
         t2, p2 = extract_time("上午十点")
         self.assertEqual(t2, "10:00")
         self.assertEqual(p2, "morning")
+        t3, _ = extract_time("下午三点一刻")
+        self.assertEqual(t3, "15:15")
+        t4, _ = extract_time("half past 3")
+        self.assertEqual(t4, "15:30")
+
+        # Negated weekday + workday resolution (2026-12-02 is Wednesday; excluding Thu picks Fri 2026-12-04)
+        self.assertEqual(
+            extract_date("除了周四以外的工作日早上十点", today=base, work_days=[1, 2, 3, 4, 5]),
+            "2026-12-04",
+        )
+        # Excluding Wednesday from Tue 2026-12-01 picks Thu 2026-12-03
+        self.assertEqual(
+            extract_date("除了周三以外的工作日", today=date(2026, 12, 1), work_days=[1, 2, 3, 4, 5]),
+            "2026-12-03",
+        )
 
     def test_multi_turn_book_reschedule_cancel(self) -> None:
         tomorrow = (date.today() + timedelta(days=1)).isoformat()
@@ -194,6 +209,53 @@ class TestDialogueBrain(unittest.TestCase):
                 self.assertEqual(res["brain_mode"], "llm")
                 self.assertTrue(res["state"]["completed"])
                 self.assertIn(f"{tomorrow}T16:00", res["reply"])
+
+    def test_compound_utterance_nearest_slot_and_service_change(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        with db_session(self.db_path) as conn:
+            ensure_call_record(conn, "CALL-TEST06", "王强", "****", "inbound", "local")
+            # Compound utterance: cancel seeded APT-DEMO01 then book tomorrow 17:00 洗头
+            res = self.brain.process_turn(
+                conn,
+                "CALL-TEST06",
+                "先帮我取消APT-DEMO01再顺便约明天下午五点洗头",
+                state={},
+                caller_name="王强",
+                turn_index=1,
+            )
+            self.assertEqual(res["intent"], "book")
+            self.assertTrue(res["state"]["completed"])
+            tools_executed = [t["tool"] for t in res["tool_calls"]]
+            self.assertIn("cancel_appointment", tools_executed)
+            self.assertIn("book_appointment", tools_executed)
+            self.assertIn(f"{tomorrow}T17:00", res["reply"])
+
+            # Service change on booked appointment via reschedule
+            res_svc = self.brain.process_turn(
+                conn,
+                "CALL-TEST06",
+                "换成剪发造型",
+                state=res["state"],
+                caller_name="王强",
+                turn_index=2,
+            )
+            self.assertEqual(res_svc["intent"], "reschedule")
+            self.assertTrue(res_svc["state"]["completed"])
+            self.assertEqual(res_svc["tool_calls"][0]["result"]["service"], "剪发造型")
+
+            # Conflict at seeded 10:30 recommends nearest slots (10:00 / 11:30) rather than 09:00
+            ensure_call_record(conn, "CALL-TEST07", "赵六", "****", "inbound", "local")
+            res_conflict = self.brain.process_turn(
+                conn,
+                "CALL-TEST07",
+                "我想预约明天上午十点半剪头发",
+                state={},
+                caller_name="赵六",
+                turn_index=1,
+            )
+            self.assertFalse(res_conflict["state"]["completed"])
+            self.assertIn("10:00", res_conflict["reply"])
+            self.assertIn("11:30", res_conflict["reply"])
 
 
 if __name__ == "__main__":

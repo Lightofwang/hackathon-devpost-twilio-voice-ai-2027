@@ -55,7 +55,14 @@ WEEKDAY_MAP = {
     "天": 6,
 }
 
-GENERIC_NAMES = {"", "访客", "匿名来电", "匿名", "来电者", "caller", "guest"}
+GENERIC_NAMES = {"", "访客", "匿名来电", "匿名", "来电者", "语音来电", "caller", "guest"}
+
+
+def _is_generic_name(name: Optional[str]) -> bool:
+    if not name:
+        return True
+    cleaned = name.strip()
+    return cleaned.lower() in GENERIC_NAMES or cleaned.startswith("来电 ")
 
 
 def _cn_to_int(token: str) -> Optional[int]:
@@ -73,12 +80,43 @@ def _cn_to_int(token: str) -> Optional[int]:
     return None
 
 
-def extract_date(text: str, today: Optional[date] = None) -> Optional[str]:
+EN_WEEKDAY_MAP = {
+    "monday": 0,
+    "mon": 0,
+    "tuesday": 1,
+    "tue": 1,
+    "wednesday": 2,
+    "wed": 2,
+    "thursday": 3,
+    "thu": 3,
+    "friday": 4,
+    "fri": 4,
+    "saturday": 5,
+    "sat": 5,
+    "sunday": 6,
+    "sun": 6,
+}
+
+
+def extract_date(
+    text: str,
+    today: Optional[date] = None,
+    work_days: Optional[list[int]] = None,
+) -> Optional[str]:
     """Extract YYYY-MM-DD date from Chinese or English expressions."""
     base = today or local_now().date()
     lower = text.lower()
+    allowed_isoweekdays = set(int(d) for d in (work_days or [1, 2, 3, 4, 5, 6, 7]))
 
-    m_iso = re.search(r"(?<!\d)(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?!\d)", text)
+    # Extract negated weekdays (e.g. "除了周三以外") so they are excluded rather than matched
+    excluded_py_wd: set[int] = set()
+    neg_pattern = re.compile(r"(?:除了|不要|避开|别约|不约)(?:下)?(?:周|星期)([一二三四五六日天])(?:以外|之外)?")
+    for m_neg in neg_pattern.finditer(text):
+        excluded_py_wd.add(WEEKDAY_MAP[m_neg.group(1)])
+    cleaned_text = neg_pattern.sub(" ", text)
+    cleaned_lower = cleaned_text.lower()
+
+    m_iso = re.search(r"(?<!\d)(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?!\d)", cleaned_text)
     if m_iso:
         try:
             d = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
@@ -86,7 +124,7 @@ def extract_date(text: str, today: Optional[date] = None) -> Optional[str]:
         except ValueError:
             pass
 
-    m_cn = re.search(r"(\d{1,2})月(\d{1,2})[日号]?", text)
+    m_cn = re.search(r"(\d{1,2})月(\d{1,2})[日号]?", cleaned_text)
     if m_cn:
         month, day = int(m_cn.group(1)), int(m_cn.group(2))
         year = base.year
@@ -98,25 +136,51 @@ def extract_date(text: str, today: Optional[date] = None) -> Optional[str]:
         except ValueError:
             pass
 
-    if "大后天" in text:
+    if "大后天" in cleaned_text:
         return (base + timedelta(days=3)).isoformat()
-    if "后天" in text or "day after tomorrow" in lower:
+    if "后天" in cleaned_text or "day after tomorrow" in cleaned_lower:
         return (base + timedelta(days=2)).isoformat()
-    if "明天" in text or "明日" in text or "tomorrow" in lower:
+    if any(k in cleaned_text for k in ("明天", "明日", "明早", "明晚")) or "tomorrow" in cleaned_lower:
         return (base + timedelta(days=1)).isoformat()
-    if "今天" in text or "今日" in text or "today" in lower:
+    if any(k in cleaned_text for k in ("今天", "今日", "今早", "今晚")) or "today" in cleaned_lower:
         return base.isoformat()
 
-    m_wk = re.search(r"(下)?(?:周|星期)([一二三四五六日天])", text)
+    m_wk = re.search(r"(下|本|这)?(?:周|星期)([一二三四五六日天])", cleaned_text)
     if m_wk:
-        is_next_week = bool(m_wk.group(1))
+        modifier = m_wk.group(1)
         target_wd = WEEKDAY_MAP[m_wk.group(2)]
         delta = (target_wd - base.weekday()) % 7
-        if delta == 0:
+        if delta == 0 and modifier != "本" and modifier != "这":
             delta = 7
-        if is_next_week and delta < 7:
+        if modifier == "下" and delta < 7:
             delta += 7
         return (base + timedelta(days=delta)).isoformat()
+
+    m_en_wk = re.search(
+        r"\b(?:(next|this)\s+)?(monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat|sunday|sun)\b",
+        cleaned_lower,
+    )
+    if m_en_wk:
+        modifier = m_en_wk.group(1)
+        target_wd = EN_WEEKDAY_MAP[m_en_wk.group(2)]
+        delta = (target_wd - base.weekday()) % 7
+        if delta == 0 and modifier != "this":
+            delta = 7
+        if modifier == "next" and delta < 7:
+            delta += 7
+        return (base + timedelta(days=delta)).isoformat()
+
+    if "工作日" in cleaned_text or "weekday" in cleaned_lower:
+        for offset in range(1, 15):
+            cand = base + timedelta(days=offset)
+            if cand.weekday() < 5 and cand.isoweekday() in allowed_isoweekdays and cand.weekday() not in excluded_py_wd:
+                return cand.isoformat()
+
+    if "周末" in cleaned_text or "weekend" in cleaned_lower:
+        for offset in range(1, 15):
+            cand = base + timedelta(days=offset)
+            if cand.weekday() >= 5 and cand.isoweekday() in allowed_isoweekdays and cand.weekday() not in excluded_py_wd:
+                return cand.isoformat()
 
     return None
 
@@ -125,13 +189,13 @@ def extract_time(text: str) -> tuple[Optional[str], Optional[str]]:
     """Extract (HH:MM, period_hint) from natural text."""
     lower = text.lower()
     period_hint: Optional[str] = None
-    if any(k in text for k in ("上午", "早上", "早间", "清晨")) or "morning" in lower:
+    if any(k in text for k in ("上午", "早上", "早间", "清晨", "明早", "今早")) or "morning" in lower:
         period_hint = "morning"
-    elif any(k in text for k in ("中午", "午间")) or "noon" in lower:
+    elif any(k in text for k in ("中午", "午间", "午休")) or "noon" in lower:
         period_hint = "noon"
     elif any(k in text for k in ("下午", "午后")) or "afternoon" in lower:
         period_hint = "afternoon"
-    elif any(k in text for k in ("晚上", "傍晚", "晚间")) or "evening" in lower:
+    elif any(k in text for k in ("晚上", "傍晚", "晚间", "明晚", "今晚")) or "evening" in lower:
         period_hint = "evening"
 
     # Match 24h HH:MM (exclude dates like 2026-01-01 by checking negative lookbehind)
@@ -149,7 +213,16 @@ def extract_time(text: str) -> tuple[Optional[str], Optional[str]]:
         if 0 <= hour <= 23 and 0 <= minute <= 59:
             return f"{hour:02d}:{minute:02d}", period_hint
 
-    # Match English 3pm / 10 am
+    # Match English "half past X" / "X o'clock" / "3pm"
+    m_half = re.search(r"\bhalf past\s+(\d{1,2})\b", lower)
+    if m_half:
+        hour = int(m_half.group(1))
+        if period_hint in ("afternoon", "evening") or (not period_hint and 1 <= hour <= 7):
+            if hour < 12:
+                hour += 12
+        if 0 <= hour <= 23:
+            return f"{hour:02d}:30", period_hint
+
     m_ampm = re.search(r"\b(\d{1,2})\s*(am|pm)\b", lower)
     if m_ampm:
         hour = int(m_ampm.group(1))
@@ -161,9 +234,17 @@ def extract_time(text: str) -> tuple[Optional[str], Optional[str]]:
         if 0 <= hour <= 23:
             return f"{hour:02d}:00", period_hint
 
-    # Match Chinese X点 / X点半 / X点Y分 / X时
+    m_oclock = re.search(r"\b(\d{1,2})\s*o'?clock\b", lower)
+    if m_oclock:
+        hour = int(m_oclock.group(1))
+        if period_hint in ("afternoon", "evening") and 1 <= hour <= 11:
+            hour += 12
+        if 0 <= hour <= 23:
+            return f"{hour:02d}:00", period_hint
+
+    # Match Chinese X点 / X点半 / X点一刻 / X点三刻 / X点Y分 / X时
     m_cn = re.search(
-        r"(上午|早上|中午|下午|晚上|傍晚)?\s*([零〇一二两三四五六七八九十\d]{1,3})\s*[点时](半|([零〇一二两三四五六七八九十\d]{1,3})分?)?",
+        r"(上午|早上|中午|下午|晚上|傍晚)?\s*([零〇一二两三四五六七八九十\d]{1,3})\s*[点时](半|一刻|三刻|([零〇一二两三四五六七八九十\d]{1,3})分?)?",
         text,
     )
     if m_cn:
@@ -173,6 +254,10 @@ def extract_time(text: str) -> tuple[Optional[str], Optional[str]]:
         if hour is not None:
             if tail == "半":
                 minute = 30
+            elif tail == "一刻":
+                minute = 15
+            elif tail == "三刻":
+                minute = 45
             elif m_cn.group(4):
                 minute = _cn_to_int(m_cn.group(4)) or 0
             else:
@@ -188,6 +273,9 @@ def extract_time(text: str) -> tuple[Optional[str], Optional[str]]:
                 hour += 12
             if 0 <= hour <= 23 and 0 <= minute <= 59:
                 return f"{hour:02d}:{minute:02d}", period_hint
+
+    if re.search(r"\bnoon\b", lower):
+        return "12:00", "noon"
 
     return None, period_hint
 
@@ -236,7 +324,11 @@ def extract_name(text: str) -> Optional[str]:
     return None
 
 
-def detect_intent(text: str, current_intent: Optional[str] = None) -> str:
+def detect_intent(
+    text: str,
+    current_intent: Optional[str] = None,
+    current_completed: bool = False,
+) -> str:
     """Classify user utterance into one of the 6 supported intents or fallback."""
     lower = text.lower()
 
@@ -256,14 +348,17 @@ def detect_intent(text: str, current_intent: Optional[str] = None) -> str:
     if any(k in text for k in ("改期", "改约", "改到", "换个时间", "换时间", "推迟", "提前")) or "reschedule" in lower:
         return "reschedule"
 
+    if any(k in text for k in ("换成", "改成")) and (current_completed or current_intent in ("reschedule", None)):
+        return "reschedule"
+
     if any(
         k in text for k in ("营业时间", "几点开门", "几点关门", "周几营业", "有哪些服务", "服务项目", "怎么收费", "价格")
     ) or any(k in lower for k in ("business hours", "opening hours", "what services", "price")):
         return "business_hours"
 
     if (
-        any(k in text for k in ("预约", "预订", "约个", "约一下", "想约", "订位", "挂号", "空档", "有空吗"))
-        or re.search(r"(?:^|[\s，,。])约(?:今天|明天|后天|大后天|下?周|星期|\d)", text)
+        any(k in text for k in ("预约", "预订", "约个", "约一下", "想约", "订位", "挂号", "空档", "有空吗", "有空"))
+        or re.search(r"(?:^|[\s，,。再])约(?:今天|明天|后天|大后天|明早|明晚|下?周|星期|\d)", text)
         or any(k in lower for k in ("book", "appointment", "availability", "available slots"))
     ):
         return "book"
@@ -274,23 +369,61 @@ def detect_intent(text: str, current_intent: Optional[str] = None) -> str:
     return "fallback"
 
 
-def _format_open_slots(slots: list[dict[str, Any]], period_hint: Optional[str] = None, limit: int = 5) -> str:
-    open_times: list[str] = []
-    for item in slots:
-        if not item.get("available"):
-            continue
-        hhmm = item["start_at"].split("T")[1]
+def _split_compound_clauses(text: str) -> list[str]:
+    """Split a compound utterance into sequential clauses only when each clause has an explicit intent."""
+    parts = re.split(r"(?:再顺便|顺便|然后再|然后|接着|，再|再(?=约|查|取消|改|转))", text)
+    clauses = [p.strip(" ，,。;；") for p in parts if p and p.strip(" ，,。;；")]
+    if len(clauses) < 2:
+        return [text]
+    detected = [detect_intent(c, current_intent=None) for c in clauses]
+    if all(i != "fallback" for i in detected) and len(set(detected)) >= 2:
+        return clauses
+    return [text]
+
+
+def _hhmm_to_minutes(hhmm: str) -> int:
+    parts = hhmm.split(":")
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def _format_open_slots(
+    slots: list[dict[str, Any]],
+    period_hint: Optional[str] = None,
+    target_time: Optional[str] = None,
+    limit: int = 5,
+) -> str:
+    open_times = [item["start_at"].split("T")[1] for item in slots if item.get("available")]
+    if not open_times:
+        return "暂无可约时段"
+
+    if target_time:
+        target_min = _hhmm_to_minutes(target_time)
+        ranked = sorted(open_times, key=lambda t: (abs(_hhmm_to_minutes(t) - target_min), t))
+        return "、".join(ranked[:limit])
+
+    filtered: list[str] = []
+    for hhmm in open_times:
         hour = int(hhmm.split(":")[0])
         if period_hint == "morning" and hour >= 12:
             continue
-        if period_hint in ("afternoon", "evening") and hour < 12:
+        if period_hint == "noon" and not (11 <= hour <= 13):
             continue
-        open_times.append(hhmm)
-    if not open_times:
-        open_times = [item["start_at"].split("T")[1] for item in slots if item.get("available")]
-    if not open_times:
-        return "暂无可约时段"
-    return "、".join(open_times[:limit])
+        if period_hint == "afternoon" and hour < 12:
+            continue
+        if period_hint == "evening" and hour < 16:
+            continue
+        filtered.append(hhmm)
+    chosen = filtered if filtered else open_times
+    return "、".join(chosen[:limit])
+
+
+def _format_unavailable_day_hint(avail: dict[str, Any], target_date: str) -> str:
+    nxt = avail.get("next_available")
+    if nxt and nxt.get("open_slots"):
+        open_str = "、".join(nxt["open_slots"][:5])
+        reason = "非营业日" if avail.get("closed") else "已约满"
+        return f"{target_date} {reason}，最近可约日期为 {nxt['date']}：{open_str}。请问您要改约这一天吗？"
+    return f"{target_date} 暂无可约时段，请更换日期或说“转人工”由客服协助。"
 
 
 def _parse_llm_json(raw_text: str) -> dict[str, Any]:
@@ -385,7 +518,56 @@ class DialogueBrain:
         caller_phone: Optional[str] = None,
         turn_index: int = 1,
     ) -> dict[str, Any]:
-        """Process a single caller turn, execute tools, and return updated state and reply."""
+        """Process a single caller turn (including sequential compound clauses) and return updated state."""
+        clauses = _split_compound_clauses(utterance)
+        if len(clauses) == 1:
+            return self._process_single_clause(
+                conn,
+                call_id=call_id,
+                utterance=utterance,
+                state=state,
+                caller_name=caller_name,
+                caller_phone=caller_phone,
+                turn_index=turn_index,
+            )
+
+        cur_state = state or {}
+        combined_tools: list[dict[str, Any]] = []
+        replies: list[str] = []
+        last_res: dict[str, Any] = {}
+        for idx, clause in enumerate(clauses):
+            res = self._process_single_clause(
+                conn,
+                call_id=call_id,
+                utterance=clause,
+                state=cur_state,
+                caller_name=caller_name,
+                caller_phone=caller_phone,
+                turn_index=turn_index * 10 + idx,
+            )
+            cur_state = res["state"]
+            combined_tools.extend(res["tool_calls"])
+            if res["reply"]:
+                replies.append(res["reply"])
+            last_res = res
+            if res["should_end"]:
+                break
+
+        last_res["reply"] = "；".join(replies)
+        last_res["tool_calls"] = combined_tools
+        return last_res
+
+    def _process_single_clause(
+        self,
+        conn: sqlite3.Connection,
+        call_id: str,
+        utterance: str,
+        state: Optional[dict[str, Any]] = None,
+        caller_name: Optional[str] = None,
+        caller_phone: Optional[str] = None,
+        turn_index: int = 1,
+    ) -> dict[str, Any]:
+        """Process a single intent clause, execute tools, and return updated state and reply."""
         settings = load_settings(conn)
         templates = settings.get("templates", {})
         cur_state: dict[str, Any] = json.loads(json.dumps(state or {}))
@@ -393,22 +575,25 @@ class DialogueBrain:
         tool_calls: list[dict[str, Any]] = []
 
         # Seed caller identity if provided externally
-        if caller_name and caller_name.strip() and caller_name.strip().lower() not in GENERIC_NAMES:
+        if caller_name and not _is_generic_name(caller_name):
             slots.setdefault("customer_name", caller_name.strip())
         if caller_phone and caller_phone.strip():
             slots.setdefault("phone", caller_phone.strip())
 
         # Optional LLM NLU extraction (falls back transparently if unavailable)
         llm_hint = _maybe_llm_extract(self.config, utterance, settings, cur_state)
-        active_intent = None if cur_state.get("completed") else cur_state.get("intent")
-        intent = detect_intent(utterance, active_intent)
+        prev_intent = cur_state.get("intent")
+        prev_completed = bool(cur_state.get("completed"))
+        active_intent = None if prev_completed else prev_intent
+        intent = detect_intent(utterance, active_intent, current_completed=prev_completed)
         if llm_hint and isinstance(llm_hint.get("intent"), str) and intent == "fallback":
             candidate = llm_hint["intent"]
             if candidate in ("book", "reschedule", "cancel", "lookup_ticket", "business_hours", "escalate"):
                 intent = candidate
 
         # Extract slots from utterance
-        found_date = extract_date(utterance)
+        work_days = settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])
+        found_date = extract_date(utterance, work_days=work_days)
         found_time, period_hint = extract_time(utterance)
         found_service = extract_service(utterance, settings)
         ids_phone = extract_ids_and_phone(utterance)
@@ -428,7 +613,7 @@ class DialogueBrain:
         # Merge optional LLM-extracted slots when regex extractors found nothing
         if llm_hint:
             if not found_date and isinstance(llm_hint.get("date"), str):
-                found_date = extract_date(llm_hint["date"]) or (
+                found_date = extract_date(llm_hint["date"], work_days=work_days) or (
                     llm_hint["date"].strip() if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", llm_hint["date"].strip()) else None
                 )
             if not found_time and isinstance(llm_hint.get("time"), str):
@@ -452,6 +637,14 @@ class DialogueBrain:
             ):
                 ids_phone["appointment_id"] = llm_hint["appointment_id"].strip().upper()
 
+        # Clear transient slots BEFORE applying newly extracted ones when starting a fresh booking
+        if intent != active_intent:
+            cur_state["completed"] = False
+            if intent == "book" and (active_intent in ("reschedule", "cancel") or prev_intent in ("reschedule", "cancel")):
+                slots.pop("date", None)
+                slots.pop("time", None)
+                slots.pop("appointment_id", None)
+
         if found_date:
             slots["date"] = found_date
         if found_time:
@@ -466,13 +659,6 @@ class DialogueBrain:
             slots["phone"] = ids_phone["phone"]
         if found_name:
             slots["customer_name"] = found_name
-
-        # Clear completed flag when starting a new explicit intent
-        if intent != active_intent:
-            cur_state["completed"] = False
-            if intent == "book" and active_intent in ("reschedule", "cancel"):
-                slots.pop("date", None)
-                slots.pop("time", None)
 
         cur_state["intent"] = intent
         cur_state["awaiting_slot"] = None
@@ -508,7 +694,10 @@ class DialogueBrain:
             play_url = str(settings.get("hold_audio_url") or "").strip() or None
 
         elif intent == "business_hours":
-            svc_desc = "、".join(f"{s['name']}({s['duration_min']}分钟)" for s in settings.get("services", []))
+            svc_desc = "、".join(
+                f"{s['name']}({s['duration_min']}分钟/{s.get('price', 0)}元)"
+                for s in settings.get("services", [])
+            )
             reply = (
                 f"{settings.get('business_name', 'CallDesk')} 营业时间为每日 "
                 f"{settings.get('open_time', '09:00')} - {settings.get('close_time', '18:00')}。"
@@ -560,6 +749,9 @@ class DialogueBrain:
                     appointment_id=slots.get("appointment_id"),
                     customer_name=slots.get("customer_name"),
                     phone=slots.get("phone"),
+                    date_hint=found_date,
+                    service_hint=found_service,
+                    disambiguate=True,
                     idempotency_key=f"{call_id}:turn:{turn_index}:cancel",
                 )
                 tool_calls.append(
@@ -574,13 +766,17 @@ class DialogueBrain:
                     "cancel_confirmed",
                     "已为您取消预约（{appointment_id}），该时段已重新释放。",
                 ).format(appointment_id=cancelled["id"], **cancelled)
+                slots.pop("appointment_id", None)
                 cur_state["completed"] = True
             except APIError as exc:
                 tool_calls.append(
                     {"tool": "cancel_appointment", "args": {}, "error": exc.message, "status": "error"}
                 )
                 cur_state["awaiting_slot"] = "appointment_id"
-                reply = "未找到待取消的预约，请提供您的预约单号（如 APT-XXXX）或预约人姓名。"
+                if exc.code == "AMBIGUOUS_APPOINTMENT":
+                    reply = exc.message
+                else:
+                    reply = "未找到待取消的预约，请提供您的预约单号（如 APT-XXXX）或预约人姓名。"
 
         elif intent == "reschedule":
             target_date = slots.get("date")
@@ -600,9 +796,14 @@ class DialogueBrain:
                             "status": "ok",
                         }
                     )
-                    open_str = _format_open_slots(avail["slots"], period_hint)
-                    cur_state["awaiting_slot"] = "time"
-                    reply = f"{target_date} 可改期的空闲时段有：{open_str}。请问您想改到几点？"
+                    if not any(s.get("available") for s in avail["slots"]):
+                        cur_state["awaiting_slot"] = "date"
+                        slots.pop("date", None)
+                        reply = _format_unavailable_day_hint(avail, target_date)
+                    else:
+                        open_str = _format_open_slots(avail["slots"], period_hint)
+                        cur_state["awaiting_slot"] = "time"
+                        reply = f"{target_date} 可改期的空闲时段有：{open_str}。请问您想改到几点？"
                 else:
                     cur_state["awaiting_slot"] = "date"
                     reply = "请问您想把预约改到哪一天几点？例如“改到后天下午两点”。"
@@ -615,9 +816,14 @@ class DialogueBrain:
                         appointment_id=slots.get("appointment_id"),
                         customer_name=slots.get("customer_name"),
                         phone=slots.get("phone"),
-                        idempotency_key=f"{call_id}:turn:{turn_index}:reschedule:{new_start_at}",
+                        new_service=found_service,
+                        date_hint=found_date if not found_service else None,
+                        service_hint=found_service,
+                        disambiguate=True,
+                        idempotency_key=f"{call_id}:turn:{turn_index}:reschedule:{new_start_at}:{found_service or ''}",
                     )
                     slots["appointment_id"] = updated["id"]
+                    slots["service"] = updated["service"]
                     tool_calls.append(
                         {
                             "tool": "reschedule_appointment",
@@ -642,9 +848,13 @@ class DialogueBrain:
                     )
                     if exc.code == "SLOT_CONFLICT":
                         avail = check_availability(conn, target_date, slots.get("service"))
-                        open_str = _format_open_slots(avail["slots"], period_hint)
+                        open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
                         cur_state["awaiting_slot"] = "time"
-                        reply = f"{exc.message}。{target_date} 其他空闲时段：{open_str}，您看换到几点合适？"
+                        slots.pop("time", None)
+                        reply = f"{exc.message}。{target_date} 临近空闲时段：{open_str}，您看换到几点合适？"
+                    elif exc.code == "AMBIGUOUS_APPOINTMENT":
+                        cur_state["awaiting_slot"] = "appointment_id"
+                        reply = exc.message
                     else:
                         cur_state["awaiting_slot"] = "appointment_id"
                         reply = f"{exc.message}。请提供您的预约单号（如 APT-XXXX）或姓名。"
@@ -660,15 +870,24 @@ class DialogueBrain:
                 reply = "好的，请问您想预约哪一天？例如“明天”或“后天”。"
             else:
                 avail = check_availability(conn, target_date, service_name)
+                open_count = sum(1 for s in avail["slots"] if s["available"])
                 tool_calls.append(
                     {
                         "tool": "check_availability",
                         "args": {"date": target_date, "service": avail["service"]},
-                        "result": {"date": avail["date"], "open_count": sum(1 for s in avail["slots"] if s["available"])},
+                        "result": {
+                            "date": avail["date"],
+                            "open_count": open_count,
+                            **({"next_available": avail["next_available"]} if avail.get("next_available") else {}),
+                        },
                         "status": "ok",
                     }
                 )
-                if not service_name and not target_time:
+                if open_count == 0:
+                    cur_state["awaiting_slot"] = "date"
+                    slots.pop("date", None)
+                    reply = _format_unavailable_day_hint(avail, target_date)
+                elif not service_name and not target_time:
                     svc_list = "、".join(s["name"] for s in settings.get("services", []))
                     open_str = _format_open_slots(avail["slots"], period_hint)
                     cur_state["awaiting_slot"] = "time"
@@ -677,7 +896,7 @@ class DialogueBrain:
                     open_str = _format_open_slots(avail["slots"], period_hint)
                     cur_state["awaiting_slot"] = "time"
                     reply = f"{target_date}（{avail['service']}）可用时段有：{open_str}。请问您希望预约几点？"
-                elif not cust_name or cust_name.strip().lower() in GENERIC_NAMES:
+                elif not cust_name or _is_generic_name(cust_name):
                     cur_state["awaiting_slot"] = "customer_name"
                     reply = f"好的，{target_date} {target_time} 有空档。请问怎么称呼您？"
                 else:
@@ -722,10 +941,10 @@ class DialogueBrain:
                             }
                         )
                         if exc.code == "SLOT_CONFLICT":
-                            open_str = _format_open_slots(avail["slots"], period_hint)
+                            open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
                             cur_state["awaiting_slot"] = "time"
                             slots.pop("time", None)
-                            reply = f"抱歉，{start_at} 已被占用。当天其他空闲时段有：{open_str}，您想改约哪个时间？"
+                            reply = f"抱歉，{start_at} 已被占用。当天临近空闲时段有：{open_str}，您想改约哪个时间？"
                         else:
                             cur_state["awaiting_slot"] = "time"
                             slots.pop("time", None)

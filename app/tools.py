@@ -39,6 +39,30 @@ def normalize_start_at(start_at: str) -> datetime:
     raise APIError("INVALID_DATETIME", f"无效时间格式，请使用 YYYY-MM-DDTHH:MM: {start_at}", 400)
 
 
+def normalize_phone_digits(phone: Optional[str]) -> str:
+    """Extract digits from a phone string and normalize common CN/US country prefixes."""
+    if not phone:
+        return ""
+    digits = "".join(ch for ch in str(phone) if ch.isdigit())
+    if len(digits) == 13 and digits.startswith("86"):
+        return digits[2:]
+    if len(digits) == 11 and digits.startswith("1"):
+        return digits[1:]
+    return digits
+
+
+def _phones_match(a: Optional[str], b: Optional[str]) -> bool:
+    da = normalize_phone_digits(a)
+    db = normalize_phone_digits(b)
+    if not da or not db:
+        return False
+    if da == db:
+        return True
+    if len(da) >= 7 and len(db) >= 7:
+        return da[-7:] == db[-7:]
+    return False
+
+
 def resolve_service(settings: dict[str, Any], service_name: Optional[str]) -> tuple[str, int]:
     """Resolve a service name or alias to (canonical_name, duration_min)."""
     services = settings.get("services") or []
@@ -136,32 +160,22 @@ def _row_to_appointment(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def check_availability(
+def _compute_day_availability(
     conn: sqlite3.Connection,
-    date_str: str,
-    service: Optional[str] = None,
-    idempotency_key: Optional[str] = None,
+    target_date: date,
+    settings: dict[str, Any],
+    canonical_service: str,
+    duration_min: int,
 ) -> dict[str, Any]:
-    """Calculate open and busy slots for a given date and optional service."""
-    cached = _get_idempotent_result(conn, "check_availability", idempotency_key)
-    if cached is not None:
-        return cached
-
-    target_date = normalize_date_str(date_str)
-    settings = load_settings(conn)
-    canonical_service, duration_min = resolve_service(settings, service)
-
     work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
     if target_date.isoweekday() not in work_days:
-        result = {
+        return {
             "date": target_date.isoformat(),
             "service": canonical_service,
             "duration_min": duration_min,
             "slots": [],
             "closed": True,
         }
-        _save_idempotent_result(conn, "check_availability", idempotency_key, result)
-        return result
 
     open_t = _parse_hhmm(settings.get("open_time", "09:00"))
     close_t = _parse_hhmm(settings.get("close_time", "18:00"))
@@ -198,13 +212,47 @@ def check_availability(
         slots.append(slot_item)
         cursor += timedelta(minutes=step_min)
 
-    result = {
+    return {
         "date": target_date.isoformat(),
         "service": canonical_service,
         "duration_min": duration_min,
         "slots": slots,
         "closed": False,
     }
+
+
+def check_availability(
+    conn: sqlite3.Connection,
+    date_str: str,
+    service: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Calculate open and busy slots for a given date and optional service."""
+    cached = _get_idempotent_result(conn, "check_availability", idempotency_key)
+    if cached is not None:
+        return cached
+
+    target_date = normalize_date_str(date_str)
+    settings = load_settings(conn)
+    canonical_service, duration_min = resolve_service(settings, service)
+
+    result = _compute_day_availability(conn, target_date, settings, canonical_service, duration_min)
+    has_open = any(s.get("available") for s in result["slots"])
+    if not has_open:
+        search_start = max(target_date, local_now().date())
+        for offset in range(1, 8):
+            cand_date = search_start + timedelta(days=offset)
+            if cand_date == target_date:
+                continue
+            cand = _compute_day_availability(conn, cand_date, settings, canonical_service, duration_min)
+            open_times = [s["start_at"].split("T")[1] for s in cand["slots"] if s.get("available")]
+            if open_times:
+                result["next_available"] = {
+                    "date": cand["date"],
+                    "open_slots": open_times[:6],
+                }
+                break
+
     _save_idempotent_result(conn, "check_availability", idempotency_key, result)
     return result
 
@@ -297,6 +345,9 @@ def _find_target_appointment(
     appointment_id: Optional[str] = None,
     customer_name: Optional[str] = None,
     phone: Optional[str] = None,
+    date_hint: Optional[str] = None,
+    service_hint: Optional[str] = None,
+    disambiguate: bool = False,
 ) -> sqlite3.Row:
     if appointment_id:
         row = conn.execute(
@@ -307,31 +358,48 @@ def _find_target_appointment(
             raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约单号 {appointment_id}", 404)
         return row
 
-    if phone and phone.strip():
-        row = conn.execute(
-            """
-            SELECT * FROM appointments
-            WHERE phone = ? AND status IN ('booked', 'rescheduled')
-            ORDER BY start_at DESC LIMIT 1
-            """,
-            (phone.strip(),),
-        ).fetchone()
-        if row:
-            return row
+    active_rows = conn.execute(
+        """
+        SELECT * FROM appointments
+        WHERE status IN ('booked', 'rescheduled')
+        ORDER BY start_at ASC
+        """
+    ).fetchall()
 
-    if customer_name and customer_name.strip():
-        row = conn.execute(
-            """
-            SELECT * FROM appointments
-            WHERE customer_name = ? AND status IN ('booked', 'rescheduled')
-            ORDER BY start_at DESC LIMIT 1
-            """,
-            (customer_name.strip(),),
-        ).fetchone()
-        if row:
-            return row
+    candidates: list[sqlite3.Row] = []
+    if phone and normalize_phone_digits(phone):
+        candidates = [r for r in active_rows if _phones_match(r["phone"], phone)]
 
-    raise APIError("APPOINTMENT_NOT_FOUND", "未找到可操作的有效预约记录", 404)
+    if not candidates and customer_name and customer_name.strip():
+        needle = customer_name.strip().lower()
+        candidates = [r for r in active_rows if str(r["customer_name"]).strip().lower() == needle]
+
+    if not candidates:
+        raise APIError("APPOINTMENT_NOT_FOUND", "未找到可操作的有效预约记录", 404)
+
+    if len(candidates) > 1:
+        narrowed = candidates
+        if date_hint:
+            by_date = [r for r in narrowed if str(r["start_at"]).startswith(date_hint)]
+            if by_date:
+                narrowed = by_date
+        if service_hint and len(narrowed) > 1:
+            settings = load_settings(conn)
+            canon_svc, _ = resolve_service(settings, service_hint)
+            by_svc = [r for r in narrowed if r["service"] == canon_svc]
+            if by_svc:
+                narrowed = by_svc
+        candidates = narrowed
+
+    if disambiguate and len(candidates) > 1:
+        summary = "、".join(f"{r['id']}({r['start_at']} {r['service']})" for r in candidates[:4])
+        raise APIError(
+            "AMBIGUOUS_APPOINTMENT",
+            f"您名下有多个有效预约：{summary}，请说明要操作哪一个单号或服务项目",
+            409,
+        )
+
+    return candidates[-1]
 
 
 def reschedule_appointment(
@@ -340,6 +408,10 @@ def reschedule_appointment(
     appointment_id: Optional[str] = None,
     customer_name: Optional[str] = None,
     phone: Optional[str] = None,
+    new_service: Optional[str] = None,
+    date_hint: Optional[str] = None,
+    service_hint: Optional[str] = None,
+    disambiguate: bool = False,
     idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Reschedule an existing active appointment to a new non-conflicting start time."""
@@ -347,13 +419,24 @@ def reschedule_appointment(
     if cached is not None:
         return cached
 
-    row = _find_target_appointment(conn, appointment_id, customer_name, phone)
+    row = _find_target_appointment(
+        conn,
+        appointment_id=appointment_id,
+        customer_name=customer_name,
+        phone=phone,
+        date_hint=date_hint,
+        service_hint=service_hint,
+        disambiguate=disambiguate,
+    )
     if row["status"] == "cancelled":
         raise APIError("APPOINTMENT_CANCELLED", f"预约 {row['id']} 已取消，无法改期", 409)
 
     settings = load_settings(conn)
     new_dt = normalize_start_at(new_start_at)
+    target_service = row["service"]
     duration_min = int(row["duration_min"])
+    if new_service:
+        target_service, duration_min = resolve_service(settings, new_service)
     end_dt = new_dt + timedelta(minutes=duration_min)
 
     now_dt = local_now()
@@ -390,10 +473,10 @@ def reschedule_appointment(
     conn.execute(
         """
         UPDATE appointments
-        SET start_at = ?, status = 'rescheduled', updated_at = ?
+        SET start_at = ?, service = ?, duration_min = ?, status = 'rescheduled', updated_at = ?
         WHERE id = ?
         """,
-        (normalized, now_iso, row["id"]),
+        (normalized, target_service, duration_min, now_iso, row["id"]),
     )
     updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
     result = _row_to_appointment(updated)
@@ -406,6 +489,9 @@ def cancel_appointment(
     appointment_id: Optional[str] = None,
     customer_name: Optional[str] = None,
     phone: Optional[str] = None,
+    date_hint: Optional[str] = None,
+    service_hint: Optional[str] = None,
+    disambiguate: bool = False,
     idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Cancel an appointment, freeing its slot for future bookings."""
@@ -413,7 +499,15 @@ def cancel_appointment(
     if cached is not None:
         return cached
 
-    row = _find_target_appointment(conn, appointment_id, customer_name, phone)
+    row = _find_target_appointment(
+        conn,
+        appointment_id=appointment_id,
+        customer_name=customer_name,
+        phone=phone,
+        date_hint=date_hint,
+        service_hint=service_hint,
+        disambiguate=disambiguate,
+    )
     now_iso = utc_now_iso()
     conn.execute(
         "UPDATE appointments SET status = 'cancelled', updated_at = ? WHERE id = ?",
@@ -443,7 +537,7 @@ def lookup_ticket(
             "SELECT * FROM tickets WHERE UPPER(id) = UPPER(?)",
             (ticket_id.strip(),),
         ).fetchone()
-    elif phone and phone.strip():
+    elif phone and normalize_phone_digits(phone):
         masked = mask_phone(phone)
         row = conn.execute(
             "SELECT * FROM tickets WHERE phone_masked = ? ORDER BY created_at DESC LIMIT 1",
@@ -451,7 +545,7 @@ def lookup_ticket(
         ).fetchone()
     elif customer_name and customer_name.strip():
         row = conn.execute(
-            "SELECT * FROM tickets WHERE customer_name = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM tickets WHERE LOWER(customer_name) = LOWER(?) ORDER BY created_at DESC LIMIT 1",
             (customer_name.strip(),),
         ).fetchone()
 

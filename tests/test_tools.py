@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 
-from app.db import db_session, init_db
+from app.db import db_session, init_db, save_settings
 from app.models import APIError
 from app.tools import (
     book_appointment,
@@ -129,6 +129,39 @@ class TestBusinessTools(unittest.TestCase):
             with self.assertRaises(APIError) as ctx2:
                 reschedule_appointment(conn, appointment_id=appt["id"], new_start_at=f"{yesterday}T15:00")
             self.assertEqual(ctx2.exception.code, "OUTSIDE_LEAD_TIME")
+
+    def test_phone_normalization_disambiguation_and_next_available(self) -> None:
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # Normalized phone matches seeded APT-DEMO02 (13800004321) with +86 and dashes
+            a1 = book_appointment(conn, "周明远", "13800004321", "剪发造型", f"{day_after}T14:00")
+            with self.assertRaises(APIError) as ctx_amb:
+                cancel_appointment(
+                    conn,
+                    phone="+86-138-0000-4321",
+                    disambiguate=True,
+                )
+            self.assertEqual(ctx_amb.exception.code, "AMBIGUOUS_APPOINTMENT")
+            self.assertEqual(ctx_amb.exception.status_code, 409)
+
+            # Narrowing by service_hint resolves ambiguity and cancels only the matching appointment
+            cancelled = cancel_appointment(
+                conn,
+                phone="+86-138-0000-4321",
+                service_hint="剪发造型",
+                disambiguate=True,
+            )
+            self.assertEqual(cancelled["id"], a1["id"])
+            self.assertEqual(cancelled["status"], "cancelled")
+
+            # Closed weekday returns next_available open day
+            tomorrow_date = date.today() + timedelta(days=1)
+            open_days = [d for d in range(1, 8) if d != tomorrow_date.isoweekday()]
+            save_settings(conn, {"work_days": open_days})
+            avail = check_availability(conn, self.tomorrow, "剪发造型")
+            self.assertTrue(avail["closed"])
+            self.assertIn("next_available", avail)
+            self.assertTrue(len(avail["next_available"]["open_slots"]) > 0)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.config import AppConfig
 from app.main import create_app
+from app.twilio_relay import compute_twilio_signature
 
 
 class TestCallDeskAPI(unittest.TestCase):
@@ -269,6 +270,55 @@ class TestCallDeskAPI(unittest.TestCase):
         self.assertEqual(self.client.patch("/api/appointments/APT-9999", json={}).status_code, 404)
         self.assertEqual(self.client.delete("/api/appointments/APT-9999").status_code, 404)
         self.assertEqual(self.client.get("/api/tickets/TK-9999").status_code, 404)
+
+    def test_twilio_signature_verification_and_outbound_missing_appt(self) -> None:
+        # Unknown appointment_id in outbound returns 404 instead of silently sending generic message
+        bad_out = self.client.post(
+            "/api/calls/outbound",
+            json={"to": "+14155550199", "appointment_id": "APT-NOTEXIST"},
+        )
+        self.assertEqual(bad_out.status_code, 404)
+        self.assertEqual(bad_out.json()["error"]["code"], "APPOINTMENT_NOT_FOUND")
+
+        # Twilio mode verifies X-Twilio-Signature when header is present
+        tmp2 = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp2.close()
+        try:
+            cfg_tw = AppConfig(
+                db_path=tmp2.name,
+                twilio_account_sid="AC_TEST",
+                twilio_auth_token="secret_token_123",
+                twilio_phone_number="+14155550000",
+                llm_provider="",
+                llm_api_key="",
+                llm_model="",
+                public_base_url="https://calldesk.example.com",
+            )
+            client_tw = TestClient(create_app(cfg_tw))
+            form_data = {"CallSid": "CA777", "From": "+14155551111", "To": "+14155550000"}
+            bad_sig = client_tw.post(
+                "/twilio/voice",
+                data=form_data,
+                headers={"X-Twilio-Signature": "invalid-sig"},
+            )
+            self.assertEqual(bad_sig.status_code, 403)
+            self.assertEqual(bad_sig.json()["error"]["code"], "INVALID_TWILIO_SIGNATURE")
+
+            good_sig = compute_twilio_signature(
+                "https://calldesk.example.com/twilio/voice",
+                form_data,
+                "secret_token_123",
+            )
+            ok_sig = client_tw.post(
+                "/twilio/voice",
+                data=form_data,
+                headers={"X-Twilio-Signature": good_sig},
+            )
+            self.assertEqual(ok_sig.status_code, 200)
+            self.assertIn("<ConversationRelay", ok_sig.text)
+        finally:
+            if os.path.exists(tmp2.name):
+                os.remove(tmp2.name)
 
 
 if __name__ == "__main__":
