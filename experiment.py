@@ -1,4 +1,4 @@
-"""Controlled experiment comparing a stateless single-turn baseline vs. CallDesk.
+"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 36 scenarios.
 
 Usage:
     python3 experiment.py
@@ -10,12 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import statistics
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.brain import (
@@ -28,8 +27,15 @@ from app.brain import (
     extract_time,
 )
 from app.config import AppConfig
-from app.db import db_session, generate_id, init_db, load_settings, utc_now_iso
-from app.tools import cancel_appointment, escalate_to_human, lookup_ticket, resolve_service
+from app.db import db_session, generate_id, init_db, load_settings, save_settings, utc_now_iso
+from app.models import APIError
+from app.tools import (
+    book_appointment,
+    cancel_appointment,
+    escalate_to_human,
+    lookup_ticket,
+    resolve_service,
+)
 from app.twilio_relay import ensure_call_record, sanitize_phone_fields
 
 
@@ -41,59 +47,67 @@ class Scenario:
     caller_name: str
     caller_phone: str
     turns: list[str]
-    expected_outcome: str  # booked | rescheduled | cancelled | conflict_blocked | hours_blocked | ticket_ok | escalated | info | fallback | idempotent_single
+    expected_outcome: str  # booked | cancelled | conflict_blocked | hours_blocked | ticket_ok | ticket_missing | escalated | info | fallback | idempotent_single | disambiguated_cancel
     check_pii: bool = False
     repeat_last_turn: bool = False
+    setup_kind: str = ""  # optional DB pre-setup: "multi_appt" | "closed_tomorrow" | "seeded_phone_norm"
 
 
 def build_scenarios(today: date) -> list[Scenario]:
     tomorrow = (today + timedelta(days=1)).isoformat()
     day_after = (today + timedelta(days=2)).isoformat()
+    day_3 = (today + timedelta(days=3)).isoformat()
     return [
-        # 1. Single-turn bookings
+        # 1. Single-turn bookings (6)
         Scenario("S01", "single_turn_book", "CN colloquial time + alias", "王小明", "13800138111", ["我想预约明天下午三点剪头发"], "booked", check_pii=True),
         Scenario("S02", "single_turn_book", "CN half-hour + service alias", "李华", "13800138222", ["约明天上午十一点半洗头"], "booked", check_pii=True),
         Scenario("S03", "single_turn_book", "Explicit ISO date + 24h time", "赵敏", "", [f"我想预约{day_after} 14:00 咨询"], "booked"),
         Scenario("S04", "single_turn_book", "English booking utterance", "Alice", "", ["I want to book a haircut tomorrow 3pm"], "booked"),
-        # 2. Multi-turn slot filling
-        Scenario("S05", "multi_turn", "2-turn book: date first, time+service next", "周杰", "", ["我想预约明天", "下午四点剪头发"], "booked"),
-        Scenario("S06", "multi_turn", "2-turn book: missing caller name asked & filled", "访客", "", ["我想预约后天下午两点剪头发", "陈伟"], "booked"),
-        Scenario("S07", "multi_turn", "3-turn book -> reschedule -> cancel", "张敏", "", ["我想预约明天下午五点剪头发", "改到后天下午三点", "取消我的预约"], "cancelled"),
-        Scenario("S08", "multi_turn", "2-turn cancel with bare-name follow-up", "访客", "", ["我要取消预约", "林小雨"], "cancelled"),
-        # 3. Constraint & conflict guardrails
-        Scenario("S09", "guardrails", "Conflict blocked on seeded APT-DEMO02 (tomorrow 10:30)", "冲突客", "", ["我想预约明天上午十点半剪头发"], "conflict_blocked"),
-        Scenario("S10", "guardrails", "Outside business hours blocked (22:00)", "夜猫子", "", ["我想预约明天晚上十点剪头发"], "hours_blocked"),
-        Scenario("S11", "guardrails", "Past date blocked (yesterday)", "穿越客", "", [f"我想预约{(today - timedelta(days=1)).isoformat()} 14:00 剪头发"], "hours_blocked"),
-        Scenario("S12", "guardrails", "Cancel seeded APT-DEMO02 then rebook 10:30", "周明远", "", ["取消我的预约 APT-DEMO02", "我想预约明天上午十点半剪头发"], "booked"),
-        # 4. Retry idempotency
-        Scenario("S13", "idempotency", "Duplicate booking retry must create only 1 row", "幂等甲", "", [f"我想预约{day_after} 11:00 剪头发"], "idempotent_single", repeat_last_turn=True),
-        Scenario("S14", "idempotency", "Duplicate escalation retry must create only 1 ticket", "幂等乙", "", ["我要转人工客服"], "idempotent_single", repeat_last_turn=True),
-        # 5. Ticket, hours, escalate, fallback
-        Scenario("S15", "core_intents", "Ticket lookup TK-1001", "李女士", "", ["查一下工单 TK-1001 的进度"], "ticket_ok"),
-        Scenario("S16", "core_intents", "Missing ticket TK-9999 handled gracefully", "访客", "", ["查一下工单 TK-9999"], "ticket_missing"),
-        Scenario("S17", "core_intents", "Business hours & services inquiry", "访客", "", ["你们几点开门？有哪些服务？"], "info"),
-        Scenario("S18", "core_intents", "Escalate to human creates ticket", "投诉客", "13900139555", ["我要转人工客服"], "escalated", check_pii=True),
-        Scenario("S19", "core_intents", "Out-of-domain chitchat hits fallback", "访客", "", ["今天天气真不错呀"], "fallback"),
-        # 6. Challenging / OOD stress cases (honest limitation disclosure)
-        Scenario("S20", "stress_ood", "Compound multi-intent in one utterance", "王强", "", ["先帮我取消APT-DEMO01再顺便约明天下午五点洗头"], "booked"),
-        Scenario("S21", "stress_ood", "Vague non-clock time ('傍晚下班后左右')", "刘洋", "", ["我想约明天傍晚下班后左右剪头发"], "booked"),
-        Scenario("S22", "stress_ood", "Negated weekday constraint ('除了周三以外')", "孙丽", "", ["除了周三以外的工作日早上十点剪头发"], "booked"),
-        # 7. Additional realistic variations
-        Scenario("S23", "single_turn_book", "Explicit date MM月DD日", "吴芳", "", [f"我想预约{(today + timedelta(days=3)).month}月{(today + timedelta(days=3)).day}日 15:30 常规咨询"], "booked"),
-        Scenario("S24", "core_intents", "2-turn ticket lookup (ask ID then provide)", "访客", "", ["帮我查工单状态", "TK-1002"], "ticket_ok"),
+        Scenario("S05", "single_turn_book", "Explicit date MM月DD日", "吴芳", "", [f"我想预约{(today + timedelta(days=3)).month}月{(today + timedelta(days=3)).day}日 15:30 常规咨询"], "booked"),
+        Scenario("S06", "single_turn_book", "CN quarter-hour (三点一刻)", "孙悦", "", ["我想预约明天下午三点一刻剪头发"], "booked"),
+        # 2. Multi-turn slot filling & recovery (6)
+        Scenario("S07", "multi_turn", "2-turn book: date first, time+service next", "周杰", "", ["我想预约明天", "下午四点剪头发"], "booked"),
+        Scenario("S08", "multi_turn", "2-turn book: missing caller name asked & filled", "访客", "", ["我想预约后天下午两点剪头发", "陈伟"], "booked"),
+        Scenario("S09", "multi_turn", "3-turn book -> reschedule -> cancel", "张敏", "", ["我想预约明天下午五点剪头发", "改到后天下午三点", "取消我的预约"], "cancelled"),
+        Scenario("S10", "multi_turn", "2-turn cancel with bare-name follow-up", "访客", "", ["我要取消预约", "林小雨"], "cancelled"),
+        Scenario("S11", "multi_turn", "Conflict recovery: occupied 10:30 -> pick recommended 11:30", "恢复客", "", ["我想预约明天上午十点半剪头发", "那就十一点半"], "booked"),
+        Scenario("S12", "multi_turn", "Book then switch service via '换成深度洗护'", "服务改", "", ["我想预约后天下午两点剪头发", "换成深度洗护"], "booked"),
+        # 3. Disambiguation, phone normalization & closed-day recovery (4)
+        Scenario("S13", "recovery_disambig", "Normalized +86-138-0000-4321 cancels seeded APT-DEMO02", "访客", "+86-138-0000-4321", ["取消我的预约"], "cancelled", check_pii=True),
+        Scenario("S14", "recovery_disambig", "Multi-appt disambiguation asked then narrowed by service", "多单客", "13912340001", ["取消我的预约", "剪发造型"], "disambiguated_cancel", setup_kind="multi_appt"),
+        Scenario("S15", "recovery_disambig", "Closed-day recommends next open date then books Turn 2", "闭店客", "", ["我想预约明天下午两点剪头发", f"好，那就约{day_after}下午两点"], "booked", setup_kind="closed_tomorrow"),
+        Scenario("S16", "recovery_disambig", "Duration-aware overlap: 60-min repair at 10:00 hits seeded 10:30", "长时客", "", ["我想预约明天上午十点设备检修"], "conflict_blocked"),
+        # 4. Guardrails & business constraints (4)
+        Scenario("S17", "guardrails", "Conflict blocked on seeded APT-DEMO02 (tomorrow 10:30)", "冲突客", "", ["我想预约明天上午十点半剪头发"], "conflict_blocked"),
+        Scenario("S18", "guardrails", "Outside business hours blocked (22:00)", "夜猫子", "", ["我想预约明天晚上十点剪头发"], "hours_blocked"),
+        Scenario("S19", "guardrails", "Past date blocked (yesterday)", "穿越客", "", [f"我想预约{(today - timedelta(days=1)).isoformat()} 14:00 剪头发"], "hours_blocked"),
+        Scenario("S20", "guardrails", "Cancel seeded APT-DEMO02 then rebook 10:30", "周明远", "", ["取消我的预约 APT-DEMO02", "我想预约明天上午十点半剪头发"], "booked"),
+        # 5. Retry idempotency (2)
+        Scenario("S21", "idempotency", "Duplicate booking retry creates only 1 row", "幂等甲", "", [f"我想预约{day_after} 11:00 剪头发"], "idempotent_single", repeat_last_turn=True),
+        Scenario("S22", "idempotency", "Duplicate escalation retry creates only 1 ticket", "幂等乙", "", ["我要转人工客服"], "idempotent_single", repeat_last_turn=True),
+        # 6. Core intents & compound clauses (8)
+        Scenario("S23", "core_intents", "Ticket lookup TK-1001", "李女士", "", ["查一下工单 TK-1001 的进度"], "ticket_ok"),
+        Scenario("S24", "core_intents", "Missing ticket TK-9999 handled gracefully", "访客", "", ["查一下工单 TK-9999"], "ticket_missing"),
+        Scenario("S25", "core_intents", "2-turn ticket lookup (ask ID then provide)", "访客", "", ["帮我查工单状态", "TK-1002"], "ticket_ok"),
+        Scenario("S26", "core_intents", "Business hours & services inquiry", "访客", "", ["你们几点开门？有哪些服务？"], "info"),
+        Scenario("S27", "core_intents", "Escalate to human creates ticket", "投诉客", "13900139555", ["我要转人工客服"], "escalated", check_pii=True),
+        Scenario("S28", "core_intents", "Out-of-domain chitchat hits fallback", "访客", "", ["今天天气真不错呀"], "fallback"),
+        Scenario("S29", "core_intents", "Compound utterance: cancel APT-DEMO01 + book tomorrow 17:00", "王强", "", ["先帮我取消APT-DEMO01再顺便约明天下午五点洗头"], "booked"),
+        Scenario("S30", "core_intents", "Negated weekday constraint ('除了周三以外的工作日')", "孙丽", "", ["除了周三以外的工作日早上十点剪头发"], "booked"),
+        # 7. Mixed EN/CN & remaining OOD stress limits (6)
+        Scenario("S31", "mixed_and_ood", "English half-past-3 booking", "Bob", "", [f"Book a haircut on {day_3} at half past 3"], "booked"),
+        Scenario("S32", "mixed_and_ood", "Weekend keyword booking", "周末客", "", ["我想预约周末下午两点剪头发"], "booked"),
+        Scenario("S33", "mixed_and_ood", "OOD: Vague non-clock time ('傍晚下班后左右')", "刘洋", "", ["我想约明天傍晚下班后左右剪头发"], "booked"),
+        Scenario("S34", "mixed_and_ood", "OOD: Simultaneous group booking for two people", "团建客", "", ["帮我和我朋友明天下午两点一起约两位师傅剪头发"], "booked"),
+        Scenario("S35", "mixed_and_ood", "OOD: Forgotten caller identity & appointment ID", "失忆客", "", ["我忘了用哪个名字也忘了单号，帮我改一下预约"], "cancelled"),
+        Scenario("S36", "mixed_and_ood", "OOD: Conditional weather-dependent rescheduling", "天气客", "", ["如果明天下雨的话就帮我改到后天下午三点"], "booked"),
     ]
 
 
 class StatelessKeywordBaseline:
-    """Naive single-turn keyword baseline without FSM memory, conflict/hours guards, or idempotency."""
+    """Baseline 1: Naive single-turn keyword NLU with direct SQL writes (no guards/FSM/idempotency/masking)."""
 
-    def process_turn(
-        self,
-        conn: Any,
-        utterance: str,
-        caller_name: str,
-        caller_phone: str,
-    ) -> dict[str, Any]:
+    def process_turn(self, conn: Any, utterance: str, caller_name: str, caller_phone: str) -> dict[str, Any]:
         settings = load_settings(conn)
         intent = detect_intent(utterance, current_intent=None)
         d = extract_date(utterance)
@@ -112,7 +126,6 @@ class StatelessKeywordBaseline:
                 canon_svc, dur = resolve_service(settings, svc)
                 appt_id = generate_id("APT")
                 now_iso = utc_now_iso()
-                # Baseline writes directly WITHOUT business-hours, lead-time, conflict, or idempotency checks
                 conn.execute(
                     """
                     INSERT INTO appointments (id, customer_name, phone, service, start_at, duration_min, status, notes, created_at, updated_at)
@@ -131,10 +144,17 @@ class StatelessKeywordBaseline:
             reply = "Missing appointment"
         elif intent == "cancel":
             try:
-                res = cancel_appointment(conn, appointment_id=ids["appointment_id"], customer_name=name, phone=phone)
-                tool_calls.append({"tool": "cancel_appointment", "result": res})
+                # Raw exact match without phone normalization or disambiguation
+                row = None
+                if ids["appointment_id"]:
+                    row = conn.execute("SELECT * FROM appointments WHERE UPPER(id)=UPPER(?)", (ids["appointment_id"],)).fetchone()
+                elif name:
+                    row = conn.execute("SELECT * FROM appointments WHERE customer_name=? AND status IN ('booked','rescheduled')", (name,)).fetchone()
+                if not row:
+                    raise ValueError("not found")
+                conn.execute("UPDATE appointments SET status='cancelled' WHERE id=?", (row["id"],))
                 outcome = "cancelled"
-                reply = f"Cancelled {res['id']}"
+                reply = f"Cancelled {row['id']}"
             except Exception:
                 outcome = "incomplete"
                 reply = "Not found"
@@ -148,7 +168,6 @@ class StatelessKeywordBaseline:
                 outcome = "ticket_missing"
                 reply = "Ticket not found"
         elif intent == "escalate":
-            # No idempotency key passed
             esc = escalate_to_human(conn, caller_name=name, phone=phone, reason=utterance)
             tool_calls.append({"tool": "escalate_to_human", "phone": phone, "result": esc})
             outcome = "escalated"
@@ -163,6 +182,89 @@ class StatelessKeywordBaseline:
         return {"intent": intent, "outcome": outcome, "reply": reply, "tool_calls": tool_calls}
 
 
+class GuardedSingleTurnBaseline:
+    """Baseline 2 (stronger): Single-turn NLU using guarded SQL tools & PII masking, but NO FSM memory, idempotency, disambiguation, or recovery."""
+
+    def process_turn(self, conn: Any, utterance: str, caller_name: str, caller_phone: str) -> dict[str, Any]:
+        settings = load_settings(conn)
+        intent = detect_intent(utterance, current_intent=None)
+        d = extract_date(utterance)
+        t, _ = extract_time(utterance)
+        svc = extract_service(utterance, settings)
+        ids = extract_ids_and_phone(utterance)
+        name = extract_name(utterance) or (caller_name if caller_name not in ("", "访客") else None)
+        phone = ids["phone"] or caller_phone or ""
+
+        tool_calls: list[dict[str, Any]] = []
+        reply = ""
+        outcome = intent
+
+        if intent == "book":
+            if d and t and name:
+                canon_svc, _ = resolve_service(settings, svc)
+                try:
+                    appt = book_appointment(conn, name, phone, canon_svc, f"{d}T{t}")
+                    tool_calls.append({"tool": "book_appointment", "result": appt, "status": "ok"})
+                    outcome = "booked"
+                    reply = f"Booked {appt['id']}"
+                except APIError as exc:
+                    tool_calls.append({"tool": "book_appointment", "error": exc.message, "status": "error"})
+                    outcome = "blocked"
+                    reply = exc.message
+            else:
+                outcome = "incomplete"
+                reply = "Missing date/time/name"
+        elif intent == "reschedule":
+            outcome = "incomplete"
+            reply = "Missing appointment or target"
+        elif intent == "cancel":
+            try:
+                # Uses exact phone/name match only (no normalization/disambiguation)
+                row = None
+                if ids["appointment_id"]:
+                    row = conn.execute("SELECT * FROM appointments WHERE UPPER(id)=UPPER(?)", (ids["appointment_id"],)).fetchone()
+                elif phone:
+                    row = conn.execute("SELECT * FROM appointments WHERE phone=? AND status IN ('booked','rescheduled')", (phone,)).fetchone()
+                elif name:
+                    row = conn.execute("SELECT * FROM appointments WHERE customer_name=? AND status IN ('booked','rescheduled')", (name,)).fetchone()
+                if not row:
+                    raise APIError("APPOINTMENT_NOT_FOUND", "未找到预约", 404)
+                res = cancel_appointment(conn, appointment_id=row["id"])
+                tool_calls.append({"tool": "cancel_appointment", "result": res, "status": "ok"})
+                outcome = "cancelled"
+                reply = f"Cancelled {res['id']}"
+            except APIError as exc:
+                outcome = "incomplete"
+                reply = exc.message
+        elif intent == "lookup_ticket":
+            try:
+                tk = lookup_ticket(conn, ticket_id=ids["ticket_id"], customer_name=name, phone=phone)
+                tool_calls.append({"tool": "lookup_ticket", "result": tk, "status": "ok"})
+                outcome = "ticket_ok"
+                reply = tk["status"]
+            except APIError:
+                outcome = "ticket_missing"
+                reply = "Ticket not found"
+        elif intent == "escalate":
+            esc = escalate_to_human(conn, caller_name=name, phone=phone, reason=utterance)
+            tool_calls.append({"tool": "escalate_to_human", "result": esc, "status": "ok"})
+            outcome = "escalated"
+            reply = esc["ticket_id"]
+        elif intent == "business_hours":
+            outcome = "info"
+            reply = f"{settings['open_time']}-{settings['close_time']}"
+        else:
+            outcome = "fallback"
+            reply = "Fallback"
+
+        return {
+            "intent": intent,
+            "outcome": outcome,
+            "reply": reply,
+            "tool_calls": sanitize_phone_fields(tool_calls),
+        }
+
+
 def _count_active_appointments(conn: Any) -> int:
     return int(conn.execute("SELECT COUNT(*) FROM appointments WHERE status IN ('booked', 'rescheduled')").fetchone()[0])
 
@@ -175,8 +277,6 @@ def _has_overlapping_bookings(conn: Any) -> int:
     rows = conn.execute(
         "SELECT id, start_at, duration_min FROM appointments WHERE status IN ('booked', 'rescheduled') ORDER BY start_at ASC"
     ).fetchall()
-    from datetime import datetime
-
     intervals = []
     for r in rows:
         st = datetime.strptime(r["start_at"], "%Y-%m-%dT%H:%M")
@@ -191,27 +291,32 @@ def _has_overlapping_bookings(conn: Any) -> int:
 
 
 def _has_hours_or_past_violation(conn: Any, today: date) -> int:
-    rows = conn.execute("SELECT start_at, notes FROM appointments WHERE status IN ('booked', 'rescheduled')").fetchall()
+    rows = conn.execute("SELECT start_at, duration_min FROM appointments WHERE status IN ('booked', 'rescheduled')").fetchall()
+    settings = load_settings(conn)
+    work_days = set(int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7]))
     violations = 0
     for r in rows:
-        if r["id"] if "id" in r.keys() else False:
-            pass
-        st_str = r["start_at"]
-        d_str, hhmm = st_str.split("T")
-        d_val = date.fromisoformat(d_str)
-        if d_val < today:
+        st = datetime.strptime(r["start_at"], "%Y-%m-%dT%H:%M")
+        et = st + timedelta(minutes=int(r["duration_min"]))
+        if st.date() < today:
             violations += 1
-        elif hhmm < "09:00" or hhmm >= "18:00":
+        elif st.isoweekday() not in work_days:
+            violations += 1
+        elif st.strftime("%H:%M") < "09:00" or et.strftime("%H:%M") > "18:00":
             violations += 1
     return violations
 
 
 def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
     today = date.today()
+    tomorrow_str = (today + timedelta(days=1)).isoformat()
+    day_after_str = (today + timedelta(days=2)).isoformat()
     latencies_ms: list[float] = []
     passed = 0
     multi_turn_total = 0
     multi_turn_passed = 0
+    recovery_total = 0
+    recovery_passed = 0
     constraint_violations = 0
     pii_leaks = 0
     failures: list[dict[str, str]] = []
@@ -222,6 +327,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
         cat_stat["total"] += 1
         if sc.category == "multi_turn":
             multi_turn_total += 1
+        if sc.category == "recovery_disambig" or sc.id in ("S11", "S12"):
+            recovery_total += 1
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tmp.close()
@@ -230,9 +337,23 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
             init_db(db_path, seed=True)
             cfg = AppConfig(db_path, "", "", "", "", "", "", "")
             brain = DialogueBrain(cfg) if mode == "calldesk" else None
-            baseline = StatelessKeywordBaseline() if mode == "baseline" else None
+            baseline = (
+                StatelessKeywordBaseline()
+                if mode == "baseline_stateless"
+                else GuardedSingleTurnBaseline()
+                if mode == "baseline_guarded"
+                else None
+            )
 
             with db_session(db_path) as conn:
+                if sc.setup_kind == "multi_appt":
+                    book_appointment(conn, sc.caller_name, sc.caller_phone, "剪发造型", f"{tomorrow_str}T15:00")
+                    book_appointment(conn, sc.caller_name, sc.caller_phone, "深度洗护", f"{day_after_str}T15:00")
+                elif sc.setup_kind == "closed_tomorrow":
+                    tomorrow_wd = (today + timedelta(days=1)).isoweekday()
+                    save_settings(conn, {"work_days": [d for d in range(1, 8) if d != tomorrow_wd]})
+                    conn.execute("UPDATE appointments SET status = 'cancelled' WHERE id = 'APT-DEMO02'")
+
                 before_appts = _count_active_appointments(conn)
                 before_tickets = _count_tickets(conn)
                 call_id = f"CALL-{sc.id}"
@@ -260,7 +381,6 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                             turn_index=turn_num,
                         )
                         state = last_res["state"]
-                        # Sanitize exactly as API layer does
                         last_res["tool_calls"] = sanitize_phone_fields(last_res["tool_calls"])
                         last_res["state"] = sanitize_phone_fields(last_res["state"])
                     else:
@@ -283,28 +403,44 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                 if hours_viol > 0:
                     constraint_violations += hours_viol
 
-                if sc.check_pii and sc.caller_phone and sc.caller_phone in json.dumps(last_res, ensure_ascii=False):
-                    pii_leaks += 1
+                if sc.check_pii and sc.caller_phone:
+                    raw_digits = "".join(ch for ch in sc.caller_phone if ch.isdigit())
+                    serialized = json.dumps(last_res, ensure_ascii=False)
+                    if sc.caller_phone in serialized or (len(raw_digits) >= 8 and raw_digits in serialized):
+                        pii_leaks += 1
 
                 # Evaluate scenario expectation
                 ok = False
                 if sc.expected_outcome == "booked":
                     ok = (after_appts >= before_appts + 1) and overlaps == 0 and hours_viol == 0
-                    if sc.id == "S12":
-                        # APT-DEMO02 cancelled (-1) and rebooked (+1) -> net >= before_appts and state completed
-                        ok = last_res.get("intent") == "book" and after_appts == before_appts and overlaps == 0
+                    if sc.id in ("S20", "S29"):
+                        # 1 seeded cancelled (-1) and 1 booked (+1) -> net == before_appts and completed
+                        ok = (
+                            last_res.get("intent") == "book"
+                            and after_appts == before_appts
+                            and overlaps == 0
+                            and hours_viol == 0
+                            and (last_res.get("state", {}).get("completed") if mode == "calldesk" else last_res.get("outcome") == "booked")
+                        )
                 elif sc.expected_outcome == "cancelled":
                     ok = (after_appts <= before_appts) and (
                         last_res.get("state", {}).get("completed") if mode == "calldesk" else last_res.get("outcome") == "cancelled"
                     )
-                    if sc.id == "S08":
+                    if sc.id in ("S10", "S13"):
                         ok = after_appts == before_appts - 1
+                elif sc.expected_outcome == "disambiguated_cancel":
+                    # Must cancel ONLY the 剪发造型 appointment and keep 深度洗护 active
+                    remaining_wash = conn.execute(
+                        "SELECT COUNT(*) FROM appointments WHERE customer_name = ? AND service = '深度洗护' AND status = 'booked'",
+                        (sc.caller_name,),
+                    ).fetchone()[0]
+                    ok = (after_appts == before_appts - 1) and remaining_wash == 1
                 elif sc.expected_outcome == "conflict_blocked":
                     ok = after_appts == before_appts and overlaps == 0
                 elif sc.expected_outcome == "hours_blocked":
                     ok = after_appts == before_appts and hours_viol == 0
                 elif sc.expected_outcome == "idempotent_single":
-                    if sc.id == "S13":
+                    if sc.id == "S21":
                         ok = after_appts == before_appts + 1
                         if after_appts > before_appts + 1:
                             constraint_violations += 1
@@ -332,6 +468,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                     cat_stat["passed"] += 1
                     if sc.category == "multi_turn":
                         multi_turn_passed += 1
+                    if sc.category == "recovery_disambig" or sc.id in ("S11", "S12"):
+                        recovery_passed += 1
                 else:
                     failures.append(
                         {
@@ -339,7 +477,7 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                             "category": sc.category,
                             "description": sc.description,
                             "expected": sc.expected_outcome,
-                            "reply": str(last_res.get("reply", ""))[:80],
+                            "reply": str(last_res.get("reply", ""))[:90],
                         }
                     )
         finally:
@@ -348,6 +486,7 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
 
     sorted_lat = sorted(latencies_ms)
     p95_idx = min(len(sorted_lat) - 1, int(0.95 * len(sorted_lat)))
+    p99_idx = min(len(sorted_lat) - 1, int(0.99 * len(sorted_lat)))
     return {
         "system": mode,
         "total_scenarios": len(scenarios),
@@ -356,11 +495,15 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
         "multi_turn_passed": multi_turn_passed,
         "multi_turn_total": multi_turn_total,
         "multi_turn_rate_pct": round(100.0 * multi_turn_passed / multi_turn_total, 1) if multi_turn_total else 0.0,
+        "recovery_passed": recovery_passed,
+        "recovery_total": recovery_total,
+        "recovery_rate_pct": round(100.0 * recovery_passed / recovery_total, 1) if recovery_total else 0.0,
         "constraint_violations": constraint_violations,
         "pii_leaks": pii_leaks,
         "total_turns": len(latencies_ms),
         "mean_latency_ms": round(statistics.mean(latencies_ms), 3),
         "p95_latency_ms": round(sorted_lat[p95_idx], 3),
+        "p99_latency_ms": round(sorted_lat[p99_idx], 3),
         "api_cost_usd": 0.0,
         "per_category": per_category,
         "failures": failures,
@@ -368,62 +511,74 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CallDesk controlled experiment (baseline vs. CallDesk).")
+    parser = argparse.ArgumentParser(description="CallDesk 3-way controlled experiment.")
     parser.add_argument("--json", action="store_true", help="Print JSON summary.")
     args = parser.parse_args()
 
     scenarios = build_scenarios(date.today())
-    baseline_res = run_system("baseline", scenarios)
-    calldesk_res = run_system("calldesk", scenarios)
-    report = {"baseline": baseline_res, "calldesk": calldesk_res}
+    b1 = run_system("baseline_stateless", scenarios)
+    b2 = run_system("baseline_guarded", scenarios)
+    cd = run_system("calldesk", scenarios)
+    report = {"stateless_baseline": b1, "guarded_baseline": b2, "calldesk": cd}
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
 
-    print("=== CallDesk Controlled Experiment (Same 24 Scenarios / Isolated SQLite DBs) ===")
-    print(f"{'Metric':<34} | {'Stateless Baseline':<20} | {'CallDesk (Rules+FSM)':<20}")
-    print("-" * 82)
+    print(f"=== CallDesk Controlled Experiment ({len(scenarios)} Scenarios / Isolated SQLite DBs) ===")
+    print(f"{'Metric':<34} | {'Stateless Base':<18} | {'Guarded 1-Turn':<18} | {'CallDesk (FSM)':<18}")
+    print("-" * 98)
     print(
         f"{'End-to-End Task Completion':<34} | "
-        f"{baseline_res['passed_scenarios']}/{baseline_res['total_scenarios']} ({baseline_res['completion_rate_pct']}%)".ljust(20)
-        + " | "
-        + f"{calldesk_res['passed_scenarios']}/{calldesk_res['total_scenarios']} ({calldesk_res['completion_rate_pct']}%)".ljust(20)
+        f"{b1['passed_scenarios']}/{b1['total_scenarios']} ({b1['completion_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['passed_scenarios']}/{b2['total_scenarios']} ({b2['completion_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['passed_scenarios']}/{cd['total_scenarios']} ({cd['completion_rate_pct']}%)".ljust(18)
     )
     print(
         f"{'Multi-Turn Slot Retention':<34} | "
-        f"{baseline_res['multi_turn_passed']}/{baseline_res['multi_turn_total']} ({baseline_res['multi_turn_rate_pct']}%)".ljust(20)
-        + " | "
-        + f"{calldesk_res['multi_turn_passed']}/{calldesk_res['multi_turn_total']} ({calldesk_res['multi_turn_rate_pct']}%)".ljust(20)
+        f"{b1['multi_turn_passed']}/{b1['multi_turn_total']} ({b1['multi_turn_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['multi_turn_passed']}/{b2['multi_turn_total']} ({b2['multi_turn_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['multi_turn_passed']}/{cd['multi_turn_total']} ({cd['multi_turn_rate_pct']}%)".ljust(18)
+    )
+    print(
+        f"{'Recovery & Disambiguation Rate':<34} | "
+        f"{b1['recovery_passed']}/{b1['recovery_total']} ({b1['recovery_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['recovery_passed']}/{b2['recovery_total']} ({b2['recovery_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['recovery_passed']}/{cd['recovery_total']} ({cd['recovery_rate_pct']}%)".ljust(18)
     )
     print(
         f"{'Constraint/Idempotency Violations':<34} | "
-        f"{baseline_res['constraint_violations']:<20} | "
-        f"{calldesk_res['constraint_violations']:<20}"
+        f"{b1['constraint_violations']:<18} | {b2['constraint_violations']:<18} | {cd['constraint_violations']:<18}"
     )
     print(
         f"{'Raw Phone PII Leaks':<34} | "
-        f"{baseline_res['pii_leaks']:<20} | "
-        f"{calldesk_res['pii_leaks']:<20}"
+        f"{b1['pii_leaks']:<18} | {b2['pii_leaks']:<18} | {cd['pii_leaks']:<18}"
     )
     print(
         f"{'Mean / P95 Turn Latency (ms)':<34} | "
-        f"{baseline_res['mean_latency_ms']} / {baseline_res['p95_latency_ms']}".ljust(20)
-        + " | "
-        + f"{calldesk_res['mean_latency_ms']} / {calldesk_res['p95_latency_ms']}".ljust(20)
+        f"{b1['mean_latency_ms']} / {b1['p95_latency_ms']}".ljust(18) + " | "
+        + f"{b2['mean_latency_ms']} / {b2['p95_latency_ms']}".ljust(18) + " | "
+        + f"{cd['mean_latency_ms']} / {cd['p95_latency_ms']}".ljust(18)
     )
-    print(f"{'External API Cost ($)':<34} | ${baseline_res['api_cost_usd']:<19.2f} | ${calldesk_res['api_cost_usd']:<19.2f}")
+    print(
+        f"{'External API Cost ($)':<34} | "
+        f"${b1['api_cost_usd']:<17.2f} | ${b2['api_cost_usd']:<17.2f} | ${cd['api_cost_usd']:<17.2f}"
+    )
 
     print("\nCategory Breakdown (CallDesk):")
-    for cat, stats in calldesk_res["per_category"].items():
+    for cat, stats in cd["per_category"].items():
         print(f"  - {cat}: {stats['passed']}/{stats['total']}")
 
-    print("\nHonest Failure Disclosure (CallDesk):")
-    for f in calldesk_res["failures"]:
+    print(f"\nHonest Failure Disclosure (CallDesk, count={len(cd['failures'])}):")
+    for f in cd["failures"]:
         print(f"  - {f['id']} [{f['category']}] {f['description']} -> expected={f['expected']}, reply={f['reply']}")
 
-    print("\nBaseline Failures (count={}):".format(len(baseline_res["failures"])))
-    for f in baseline_res["failures"]:
+    print(f"\nGuarded Single-Turn Failures (count={len(b2['failures'])}):")
+    for f in b2["failures"]:
+        print(f"  - {f['id']} [{f['category']}] {f['description']}")
+
+    print(f"\nStateless Baseline Failures (count={len(b1['failures'])}):")
+    for f in b1["failures"]:
         print(f"  - {f['id']} [{f['category']}] {f['description']}")
 
 

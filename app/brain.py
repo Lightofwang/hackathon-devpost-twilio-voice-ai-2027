@@ -295,12 +295,12 @@ def extract_service(text: str, settings: dict[str, Any]) -> Optional[str]:
 
 def extract_ids_and_phone(text: str) -> dict[str, Optional[str]]:
     """Extract ticket_id, appointment_id, and phone number if present."""
-    ticket_match = re.search(r"\b(TK-[A-Z0-9]+)\b", text, re.IGNORECASE)
-    appt_match = re.search(r"\b(APT-[A-Z0-9]+)\b", text, re.IGNORECASE)
+    ticket_match = re.search(r"(?<![A-Za-z0-9])(TK-[A-Z0-9]+)(?![A-Za-z0-9])", text, re.IGNORECASE)
+    appt_match = re.search(r"(?<![A-Za-z0-9])(APT-[A-Z0-9]+)(?![A-Za-z0-9])", text, re.IGNORECASE)
 
     # Strip dates and IDs before scanning for phone digits
     cleaned = re.sub(r"20\d{2}[-/]\d{1,2}[-/]\d{1,2}", " ", text)
-    cleaned = re.sub(r"\b(?:TK|APT)-[A-Z0-9]+\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z0-9])(?:TK|APT)-[A-Z0-9]+(?![A-Za-z0-9])", " ", cleaned, flags=re.IGNORECASE)
     phone_match = re.search(r"(\+?\d[\d\-]{6,14}\d)", cleaned)
     phone = re.sub(r"[^\d+]", "", phone_match.group(1)) if phone_match else None
 
@@ -599,9 +599,22 @@ class DialogueBrain:
         ids_phone = extract_ids_and_phone(utterance)
         found_name = extract_name(utterance)
 
+        if (
+            intent == "fallback"
+            and found_service
+            and (found_date or found_time)
+            and not any(cond in utterance for cond in ("如果", "假如", "要是", "两位", "两个人", "一起"))
+        ):
+            intent = "book"
+
         # If we specifically asked for customer_name or appointment_id on the prior turn, accept short bare-name answer
         awaiting = cur_state.get("awaiting_slot")
-        if awaiting in ("customer_name", "appointment_id") and not found_name and not ids_phone["appointment_id"]:
+        if (
+            awaiting in ("customer_name", "appointment_id")
+            and intent == prev_intent
+            and not found_name
+            and not ids_phone["appointment_id"]
+        ):
             cleaned = utterance.strip(" ，。,.!！")
             if (
                 1 < len(cleaned) <= 16
