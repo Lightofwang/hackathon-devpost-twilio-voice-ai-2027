@@ -340,6 +340,124 @@ def book_appointment(
     return result
 
 
+def lookup_appointments(
+    conn: sqlite3.Connection,
+    appointment_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    date_hint: Optional[str] = None,
+    service_hint: Optional[str] = None,
+    include_cancelled: bool = False,
+    idempotency_key: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Find matching appointments by ID, normalized phone, or customer name."""
+    cached = _get_idempotent_result(conn, "lookup_appointments", idempotency_key)
+    if cached is not None:
+        return list(cached.get("items", []))
+
+    if appointment_id and appointment_id.strip():
+        row = conn.execute(
+            "SELECT * FROM appointments WHERE UPPER(id) = UPPER(?)",
+            (appointment_id.strip(),),
+        ).fetchone()
+        if not row:
+            raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约单号 {appointment_id}", 404)
+        items = [_row_to_appointment(row)]
+        _save_idempotent_result(conn, "lookup_appointments", idempotency_key, {"items": items})
+        return items
+
+    statuses = ("booked", "rescheduled", "done", "cancelled") if include_cancelled else ("booked", "rescheduled")
+    placeholders = ",".join("?" for _ in statuses)
+    rows = conn.execute(
+        f"SELECT * FROM appointments WHERE status IN ({placeholders}) ORDER BY start_at ASC",
+        statuses,
+    ).fetchall()
+
+    candidates: list[sqlite3.Row] = []
+    if phone and normalize_phone_digits(phone):
+        candidates = [r for r in rows if _phones_match(r["phone"], phone)]
+    if not candidates and customer_name and customer_name.strip():
+        needle = customer_name.strip().lower()
+        candidates = [r for r in rows if str(r["customer_name"]).strip().lower() == needle]
+
+    if date_hint and len(candidates) > 1:
+        by_date = [r for r in candidates if str(r["start_at"]).startswith(date_hint)]
+        if by_date:
+            candidates = by_date
+    if service_hint and len(candidates) > 1:
+        settings = load_settings(conn)
+        canon_svc, _ = resolve_service(settings, service_hint)
+        by_svc = [r for r in candidates if r["service"] == canon_svc]
+        if by_svc:
+            candidates = by_svc
+
+    if not candidates:
+        raise APIError("APPOINTMENT_NOT_FOUND", "未找到有效的预约记录", 404)
+
+    items = [_row_to_appointment(r) for r in candidates]
+    _save_idempotent_result(conn, "lookup_appointments", idempotency_key, {"items": items})
+    return items
+
+
+def get_caller_context(
+    conn: sqlite3.Connection,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return privacy-safe caller context (active appointments & open tickets) for Call Desk display."""
+    active_appts: list[dict[str, Any]] = []
+    open_tickets: list[dict[str, Any]] = []
+
+    has_phone = bool(phone and normalize_phone_digits(phone))
+    has_name = bool(customer_name and customer_name.strip() and customer_name.strip() not in ("访客", "匿名来电", "语音来电"))
+    if not has_phone and not has_name:
+        return {"appointments": [], "tickets": [], "is_repeat_caller": False}
+
+    appt_rows = conn.execute(
+        "SELECT * FROM appointments WHERE status IN ('booked', 'rescheduled') ORDER BY start_at ASC"
+    ).fetchall()
+    for r in appt_rows:
+        matched = (has_phone and _phones_match(r["phone"], phone)) or (
+            has_name and str(r["customer_name"]).strip().lower() == str(customer_name).strip().lower()
+        )
+        if matched:
+            active_appts.append(
+                {
+                    "id": r["id"],
+                    "customer_name": r["customer_name"],
+                    "phone_masked": mask_phone(r["phone"]),
+                    "service": r["service"],
+                    "start_at": r["start_at"],
+                    "duration_min": int(r["duration_min"]),
+                    "status": r["status"],
+                }
+            )
+
+    ticket_rows = conn.execute(
+        "SELECT * FROM tickets WHERE status != 'resolved' ORDER BY created_at DESC LIMIT 10"
+    ).fetchall()
+    masked_target = mask_phone(phone) if has_phone else ""
+    for t in ticket_rows:
+        matched = (has_phone and masked_target != "****" and t["phone_masked"] == masked_target) or (
+            has_name and str(t["customer_name"]).strip().lower() == str(customer_name).strip().lower()
+        )
+        if matched:
+            open_tickets.append(
+                {
+                    "id": t["id"],
+                    "issue": t["issue"],
+                    "status": t["status"],
+                    "eta": t["eta"],
+                }
+            )
+
+    return {
+        "appointments": active_appts[:5],
+        "tickets": open_tickets[:5],
+        "is_repeat_caller": bool(active_appts or open_tickets),
+    }
+
+
 def _find_target_appointment(
     conn: sqlite3.Connection,
     appointment_id: Optional[str] = None,

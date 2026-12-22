@@ -14,6 +14,8 @@ from app.tools import (
     cancel_appointment,
     check_availability,
     escalate_to_human,
+    get_caller_context,
+    lookup_appointments,
     lookup_ticket,
     reschedule_appointment,
 )
@@ -162,6 +164,22 @@ class TestBusinessTools(unittest.TestCase):
             self.assertTrue(avail["closed"])
             self.assertIn("next_available", avail)
             self.assertTrue(len(avail["next_available"]["open_slots"]) > 0)
+
+    def test_lookup_appointments_and_caller_context(self) -> None:
+        with db_session(self.db_path) as conn:
+            # Normalized phone matches seeded APT-DEMO02 (周明远, 13800004321)
+            found = lookup_appointments(conn, phone="+86-138-0000-4321")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["id"], "APT-DEMO02")
+
+            # Caller context masks phone and includes active appointments & open tickets
+            escalate_to_human(conn, caller_name="周明远", phone="13800004321", reason="测试工单上下文")
+            ctx = get_caller_context(conn, customer_name="周明远", phone="+86-138-0000-4321")
+            self.assertTrue(ctx["is_repeat_caller"])
+            self.assertEqual(len(ctx["appointments"]), 1)
+            self.assertEqual(ctx["appointments"][0]["phone_masked"], "***4321")
+            self.assertNotIn("phone", ctx["appointments"][0])
+            self.assertEqual(len(ctx["tickets"]), 1)
 
 
 if __name__ == "__main__":

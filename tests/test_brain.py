@@ -48,6 +48,9 @@ class TestDialogueBrain(unittest.TestCase):
         self.assertEqual(detect_intent("查一下工单 TK-1001 的进度"), "lookup_ticket")
         self.assertEqual(detect_intent("你们几点开门？有哪些服务？"), "business_hours")
         self.assertEqual(detect_intent("我要转人工客服"), "escalate")
+        self.assertEqual(detect_intent("查一下我的预约"), "lookup_appointment")
+        self.assertEqual(detect_intent("我约的是几点来着"), "lookup_appointment")
+        self.assertEqual(detect_intent("剪头发多少钱？要多久？"), "business_hours")
         self.assertEqual(detect_intent("今天天气真不错呀"), "fallback")
 
     def test_date_and_time_extraction(self) -> None:
@@ -256,6 +259,74 @@ class TestDialogueBrain(unittest.TestCase):
             self.assertFalse(res_conflict["state"]["completed"])
             self.assertIn("10:00", res_conflict["reply"])
             self.assertIn("11:30", res_conflict["reply"])
+
+    def test_appointment_lookup_self_correction_and_slot_preference(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # 1. Lookup existing appointment via normalized phone then follow up with reschedule
+            ensure_call_record(conn, "CALL-TEST08", "访客", "***4321", "inbound", "local")
+            r_lk = self.brain.process_turn(
+                conn,
+                "CALL-TEST08",
+                "帮我查一下我的预约",
+                state={},
+                caller_phone="+86-138-0000-4321",
+                turn_index=1,
+            )
+            self.assertEqual(r_lk["intent"], "lookup_appointment")
+            self.assertTrue(r_lk["state"]["completed"])
+            self.assertIn("APT-DEMO02", r_lk["reply"])
+            self.assertTrue(r_lk["caller_context"]["is_repeat_caller"])
+
+            r_mv = self.brain.process_turn(
+                conn,
+                "CALL-TEST08",
+                "帮我改到后天下午三点",
+                state=r_lk["state"],
+                caller_phone="+86-138-0000-4321",
+                turn_index=2,
+            )
+            self.assertEqual(r_mv["intent"], "reschedule")
+            self.assertTrue(r_mv["state"]["completed"])
+            self.assertIn(f"{day_after}T15:00", r_mv["reply"])
+
+            # 2. Mid-booking self-correction does not fail into reschedule
+            ensure_call_record(conn, "CALL-TEST09", "刘备", "****", "inbound", "local")
+            b1 = self.brain.process_turn(conn, "CALL-TEST09", "我想预约明天", state={}, caller_name="刘备", turn_index=1)
+            self.assertEqual(b1["intent"], "book")
+            self.assertFalse(b1["state"]["completed"])
+            b2 = self.brain.process_turn(
+                conn, "CALL-TEST09", "不对，改到后天下午四点剪头发", state=b1["state"], caller_name="刘备", turn_index=2
+            )
+            self.assertEqual(b2["intent"], "book")
+            self.assertTrue(b2["state"]["completed"])
+            self.assertIn(f"{day_after}T16:00", b2["reply"])
+
+            # 3. Service-specific pricing/duration inquiry followed by earliest slot booking
+            ensure_call_record(conn, "CALL-TEST10", "关羽", "****", "inbound", "local")
+            q1 = self.brain.process_turn(
+                conn, "CALL-TEST10", "剪头发多少钱？要多久？", state={}, caller_name="关羽", turn_index=1
+            )
+            self.assertEqual(q1["intent"], "business_hours")
+            self.assertIn("68", q1["reply"])
+            self.assertIn("30", q1["reply"])
+            q2 = self.brain.process_turn(
+                conn, "CALL-TEST10", "那帮我约明天最早的时段", state=q1["state"], caller_name="关羽", turn_index=2
+            )
+            self.assertEqual(q2["intent"], "book")
+            self.assertTrue(q2["state"]["completed"])
+            self.assertIn(f"{tomorrow}T09:00", q2["reply"])
+
+            # 4. Human takeover hold suppresses automated replies
+            held_state = dict(q2["state"])
+            held_state["taken_over"] = True
+            h1 = self.brain.process_turn(
+                conn, "CALL-TEST10", "喂，有人在吗", state=held_state, caller_name="关羽", turn_index=3
+            )
+            self.assertEqual(h1["intent"], "manual_takeover")
+            self.assertEqual(h1["reply"], "")
+            self.assertTrue(h1["taken_over"])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ from app.tools import (
     cancel_appointment,
     check_availability,
     escalate_to_human,
+    get_caller_context,
+    lookup_appointments,
     lookup_ticket,
     reschedule_appointment,
     resolve_service,
@@ -280,6 +282,20 @@ def extract_time(text: str) -> tuple[Optional[str], Optional[str]]:
     return None, period_hint
 
 
+def extract_time_preference(text: str) -> Optional[str]:
+    """Detect relative slot preference such as earliest or latest open slot."""
+    lower = text.lower()
+    if any(k in text for k in ("最早", "第一班", "尽早")) or any(
+        k in lower for k in ("earliest", "first available")
+    ):
+        return "earliest"
+    if any(k in text for k in ("最晚", "最后一班", "晚一点的最后")) or any(
+        k in lower for k in ("latest", "last available")
+    ):
+        return "latest"
+    return None
+
+
 def extract_service(text: str, settings: dict[str, Any]) -> Optional[str]:
     """Match service name or alias from settings."""
     lower = text.lower()
@@ -329,7 +345,7 @@ def detect_intent(
     current_intent: Optional[str] = None,
     current_completed: bool = False,
 ) -> str:
-    """Classify user utterance into one of the 6 supported intents or fallback."""
+    """Classify user utterance into one of the supported intents or fallback."""
     lower = text.lower()
 
     if any(k in text for k in ("转人工", "人工", "客服", "真人", "投诉", "找人")) or any(
@@ -345,25 +361,55 @@ def detect_intent(
     if any(k in text for k in ("取消", "退订", "不去了", "作废")) or "cancel" in lower:
         return "cancel"
 
+    has_apt_id = bool(re.search(r"(?<![A-Za-z0-9])APT-[A-Z0-9]+", text, re.IGNORECASE))
+    # Mid-booking self-correction (e.g. "不对，改到后天" / "换成深度洗护") stays in book until completed
+    if current_intent == "book" and not current_completed and not has_apt_id:
+        if any(k in text for k in ("改到", "换成", "改成", "不对", "我说的是", "算了还是")):
+            return "book"
+
     if any(k in text for k in ("改期", "改约", "改到", "换个时间", "换时间", "推迟", "提前")) or "reschedule" in lower:
         return "reschedule"
 
     if any(k in text for k in ("换成", "改成")) and (current_completed or current_intent in ("reschedule", None)):
         return "reschedule"
 
+    if (
+        re.search(r"(?:查(?:一下|下|询)?|确认(?:一下)?|看看)(?:我|名下)?(?:的)?预约", text)
+        or any(k in text for k in ("我约的是几点", "我预约的是几点", "我约了几点", "预约了什么时候", "预约的是什么时候", "我有预约吗", "名下预约"))
+        or any(k in lower for k in ("check my appointment", "when is my appointment", "confirm my appointment", "lookup appointment", "find my appointment"))
+        or (has_apt_id and not any(k in text for k in ("预约", "约", "改", "取消")) and "book" not in lower)
+    ):
+        return "lookup_appointment"
+
     if any(
-        k in text for k in ("营业时间", "几点开门", "几点关门", "周几营业", "有哪些服务", "服务项目", "怎么收费", "价格")
-    ) or any(k in lower for k in ("business hours", "opening hours", "what services", "price")):
+        k in text
+        for k in (
+            "营业时间",
+            "几点开门",
+            "几点关门",
+            "周几营业",
+            "有哪些服务",
+            "服务项目",
+            "怎么收费",
+            "价格",
+            "多少钱",
+            "收费",
+            "价位",
+            "要多久",
+            "多长时间",
+            "几分钟",
+        )
+    ) or any(k in lower for k in ("business hours", "opening hours", "what services", "price", "how much", "how long")):
         return "business_hours"
 
     if (
         any(k in text for k in ("预约", "预订", "约个", "约一下", "想约", "订位", "挂号", "空档", "有空吗", "有空"))
-        or re.search(r"(?:^|[\s，,。再])约(?:今天|明天|后天|大后天|明早|明晚|下?周|星期|\d)", text)
+        or re.search(r"(?<!改)(?<!大)约(?:今天|明天|后天|大后天|明早|明晚|下?周|星期|\d)", text)
         or any(k in lower for k in ("book", "appointment", "availability", "available slots"))
     ):
         return "book"
 
-    if current_intent in ("book", "reschedule", "cancel", "lookup_ticket"):
+    if current_intent in ("book", "reschedule", "cancel", "lookup_ticket", "lookup_appointment"):
         return current_intent
 
     return "fallback"
@@ -384,6 +430,30 @@ def _split_compound_clauses(text: str) -> list[str]:
 def _hhmm_to_minutes(hhmm: str) -> int:
     parts = hhmm.split(":")
     return int(parts[0]) * 60 + int(parts[1])
+
+
+def _pick_preferred_slot(
+    slots: list[dict[str, Any]],
+    preference: str,
+    period_hint: Optional[str] = None,
+) -> Optional[str]:
+    open_times = [item["start_at"].split("T")[1] for item in slots if item.get("available")]
+    if not open_times:
+        return None
+    filtered: list[str] = []
+    for hhmm in open_times:
+        hour = int(hhmm.split(":")[0])
+        if period_hint == "morning" and hour >= 12:
+            continue
+        if period_hint == "noon" and not (11 <= hour <= 13):
+            continue
+        if period_hint == "afternoon" and hour < 12:
+            continue
+        if period_hint == "evening" and hour < 16:
+            continue
+        filtered.append(hhmm)
+    pool = filtered if filtered else open_times
+    return pool[0] if preference == "earliest" else pool[-1]
 
 
 def _format_open_slots(
@@ -519,6 +589,26 @@ class DialogueBrain:
         turn_index: int = 1,
     ) -> dict[str, Any]:
         """Process a single caller turn (including sequential compound clauses) and return updated state."""
+        if state and state.get("taken_over"):
+            slots = state.get("slots") if isinstance(state.get("slots"), dict) else {}
+            caller_ctx = get_caller_context(
+                conn,
+                customer_name=slots.get("customer_name") or caller_name,
+                phone=slots.get("phone") or caller_phone,
+            )
+            return {
+                "reply": "",
+                "intent": "manual_takeover",
+                "tool_calls": [],
+                "state": state,
+                "caller_context": caller_ctx,
+                "should_end": False,
+                "send_digits": None,
+                "play_url": None,
+                "brain_mode": "manual",
+                "taken_over": True,
+            }
+
         clauses = _split_compound_clauses(utterance)
         if len(clauses) == 1:
             return self._process_single_clause(
@@ -588,13 +678,22 @@ class DialogueBrain:
         intent = detect_intent(utterance, active_intent, current_completed=prev_completed)
         if llm_hint and isinstance(llm_hint.get("intent"), str) and intent == "fallback":
             candidate = llm_hint["intent"]
-            if candidate in ("book", "reschedule", "cancel", "lookup_ticket", "business_hours", "escalate"):
+            if candidate in (
+                "book",
+                "reschedule",
+                "cancel",
+                "lookup_ticket",
+                "lookup_appointment",
+                "business_hours",
+                "escalate",
+            ):
                 intent = candidate
 
         # Extract slots from utterance
         work_days = settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])
         found_date = extract_date(utterance, work_days=work_days)
         found_time, period_hint = extract_time(utterance)
+        time_pref = extract_time_preference(utterance)
         found_service = extract_service(utterance, settings)
         ids_phone = extract_ids_and_phone(utterance)
         found_name = extract_name(utterance)
@@ -707,16 +806,82 @@ class DialogueBrain:
             play_url = str(settings.get("hold_audio_url") or "").strip() or None
 
         elif intent == "business_hours":
-            svc_desc = "、".join(
-                f"{s['name']}({s['duration_min']}分钟/{s.get('price', 0)}元)"
-                for s in settings.get("services", [])
-            )
-            reply = (
-                f"{settings.get('business_name', 'CallDesk')} 营业时间为每日 "
-                f"{settings.get('open_time', '09:00')} - {settings.get('close_time', '18:00')}。"
-                f"目前支持的服务项目有：{svc_desc}。如需预约请告诉我您想预约的日期与时间。"
-            )
+            services = settings.get("services", [])
+            asks_all = any(k in utterance for k in ("有哪些服务", "服务项目", "全部服务")) or "what services" in utterance.lower()
+            matched_svc = next((s for s in services if s["name"] == found_service), None) if found_service else None
+            if matched_svc and not asks_all:
+                reply = (
+                    f"{matched_svc['name']}时长 {matched_svc['duration_min']} 分钟，参考收费 {matched_svc.get('price', 0)} 元。"
+                    f"{settings.get('business_name', 'CallDesk')} 营业时间为每日 "
+                    f"{settings.get('open_time', '09:00')} - {settings.get('close_time', '18:00')}，如需预约请直接告诉我日期和时间。"
+                )
+            else:
+                svc_desc = "、".join(
+                    f"{s['name']}({s['duration_min']}分钟/{s.get('price', 0)}元)"
+                    for s in services
+                )
+                reply = (
+                    f"{settings.get('business_name', 'CallDesk')} 营业时间为每日 "
+                    f"{settings.get('open_time', '09:00')} - {settings.get('close_time', '18:00')}。"
+                    f"目前支持的服务项目有：{svc_desc}。如需预约请告诉我您想预约的日期与时间。"
+                )
             cur_state["completed"] = True
+
+        elif intent == "lookup_appointment":
+            has_lookup_key = bool(
+                slots.get("appointment_id")
+                or slots.get("phone")
+                or (slots.get("customer_name") and not _is_generic_name(slots.get("customer_name")))
+            )
+            if not has_lookup_key:
+                cur_state["awaiting_slot"] = "appointment_id"
+                reply = "请问您的预约单号（如 APT-XXXX）、姓名或手机号是多少？"
+            else:
+                try:
+                    appts = lookup_appointments(
+                        conn,
+                        appointment_id=slots.get("appointment_id"),
+                        customer_name=slots.get("customer_name"),
+                        phone=slots.get("phone"),
+                        date_hint=found_date,
+                        service_hint=found_service,
+                    )
+                    tool_calls.append(
+                        {
+                            "tool": "lookup_appointments",
+                            "args": {
+                                "appointment_id": slots.get("appointment_id"),
+                                "customer_name": slots.get("customer_name"),
+                            },
+                            "result": {"count": len(appts), "appointments": appts[:3]},
+                            "status": "ok",
+                        }
+                    )
+                    if len(appts) == 1:
+                        a = appts[0]
+                        slots["appointment_id"] = a["id"]
+                        slots["service"] = a["service"]
+                        slots["date"] = a["start_at"][:10]
+                        slots["time"] = a["start_at"][11:16]
+                        reply = (
+                            f"为您查到预约 {a['id']}：{a['start_at']} 的{a['service']}（时长{a['duration_min']}分钟，"
+                            f"状态：{a['status']}）。如需改期或取消请直接告诉我。"
+                        )
+                    else:
+                        summary = "；".join(f"{a['id']}({a['start_at']} {a['service']})" for a in appts[:3])
+                        reply = f"为您查到 {len(appts)} 条有效预约：{summary}。如需改期或取消，请说明具体单号或服务项目。"
+                    cur_state["completed"] = True
+                except APIError as exc:
+                    tool_calls.append(
+                        {
+                            "tool": "lookup_appointments",
+                            "args": {"appointment_id": slots.get("appointment_id")},
+                            "error": exc.message,
+                            "status": "error",
+                        }
+                    )
+                    cur_state["awaiting_slot"] = "appointment_id"
+                    reply = f"未查到有效预约（{exc.message}），请提供预约单号（如 APT-XXXX）或预约人姓名。"
 
         elif intent == "lookup_ticket":
             if not slots.get("ticket_id") and not slots.get("phone") and not slots.get("customer_name"):
@@ -900,68 +1065,74 @@ class DialogueBrain:
                     cur_state["awaiting_slot"] = "date"
                     slots.pop("date", None)
                     reply = _format_unavailable_day_hint(avail, target_date)
-                elif not service_name and not target_time:
-                    svc_list = "、".join(s["name"] for s in settings.get("services", []))
-                    open_str = _format_open_slots(avail["slots"], period_hint)
-                    cur_state["awaiting_slot"] = "time"
-                    reply = f"{target_date} 可预约时段包括：{open_str}。请问您想预约哪项服务（{svc_list}）以及具体几点？"
-                elif not target_time:
-                    open_str = _format_open_slots(avail["slots"], period_hint)
-                    cur_state["awaiting_slot"] = "time"
-                    reply = f"{target_date}（{avail['service']}）可用时段有：{open_str}。请问您希望预约几点？"
-                elif not cust_name or _is_generic_name(cust_name):
-                    cur_state["awaiting_slot"] = "customer_name"
-                    reply = f"好的，{target_date} {target_time} 有空档。请问怎么称呼您？"
                 else:
-                    if not service_name:
-                        service_name, _ = resolve_service(settings, None)
-                        slots["service"] = service_name
-                    start_at = f"{target_date}T{target_time}"
-                    try:
-                        appt = book_appointment(
-                            conn,
-                            customer_name=cust_name,
-                            phone=slots.get("phone", ""),
-                            service=service_name,
-                            start_at=start_at,
-                            idempotency_key=f"{call_id}:book:{start_at}:{service_name}:{cust_name}",
-                        )
-                        slots["appointment_id"] = appt["id"]
-                        tool_calls.append(
-                            {
-                                "tool": "book_appointment",
-                                "args": {
-                                    "customer_name": cust_name,
-                                    "service": appt["service"],
-                                    "start_at": appt["start_at"],
-                                },
-                                "result": appt,
-                                "status": "ok",
-                            }
-                        )
-                        reply = templates.get(
-                            "booking_confirmed",
-                            "已为{customer_name}预约{start_at}的{service}（时长{duration_min}分钟），预约号 {appointment_id}。",
-                        ).format(appointment_id=appt["id"], **appt)
-                        cur_state["completed"] = True
-                    except APIError as exc:
-                        tool_calls.append(
-                            {
-                                "tool": "book_appointment",
-                                "args": {"start_at": start_at, "service": service_name},
-                                "error": exc.message,
-                                "status": "error",
-                            }
-                        )
-                        if exc.code == "SLOT_CONFLICT":
-                            open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
-                            cur_state["awaiting_slot"] = "time"
-                            slots.pop("time", None)
-                            reply = f"抱歉，{start_at} 已被占用。当天临近空闲时段有：{open_str}，您想改约哪个时间？"
-                        else:
-                            cur_state["awaiting_slot"] = "time"
-                            slots.pop("time", None)
-                            reply = f"预约未能完成：{exc.message}。请重新选择营业时间内的时段。"
+                    if not target_time and time_pref:
+                        picked = _pick_preferred_slot(avail["slots"], time_pref, period_hint)
+                        if picked:
+                            target_time = picked
+                            slots["time"] = picked
+                    if not service_name and not target_time:
+                        svc_list = "、".join(s["name"] for s in settings.get("services", []))
+                        open_str = _format_open_slots(avail["slots"], period_hint)
+                        cur_state["awaiting_slot"] = "time"
+                        reply = f"{target_date} 可预约时段包括：{open_str}。请问您想预约哪项服务（{svc_list}）以及具体几点？"
+                    elif not target_time:
+                        open_str = _format_open_slots(avail["slots"], period_hint)
+                        cur_state["awaiting_slot"] = "time"
+                        reply = f"{target_date}（{avail['service']}）可用时段有：{open_str}。请问您希望预约几点？"
+                    elif not cust_name or _is_generic_name(cust_name):
+                        cur_state["awaiting_slot"] = "customer_name"
+                        reply = f"好的，{target_date} {target_time} 有空档。请问怎么称呼您？"
+                    else:
+                        if not service_name:
+                            service_name, _ = resolve_service(settings, None)
+                            slots["service"] = service_name
+                        start_at = f"{target_date}T{target_time}"
+                        try:
+                            appt = book_appointment(
+                                conn,
+                                customer_name=cust_name,
+                                phone=slots.get("phone", ""),
+                                service=service_name,
+                                start_at=start_at,
+                                idempotency_key=f"{call_id}:book:{start_at}:{service_name}:{cust_name}",
+                            )
+                            slots["appointment_id"] = appt["id"]
+                            tool_calls.append(
+                                {
+                                    "tool": "book_appointment",
+                                    "args": {
+                                        "customer_name": cust_name,
+                                        "service": appt["service"],
+                                        "start_at": appt["start_at"],
+                                    },
+                                    "result": appt,
+                                    "status": "ok",
+                                }
+                            )
+                            reply = templates.get(
+                                "booking_confirmed",
+                                "已为{customer_name}预约{start_at}的{service}（时长{duration_min}分钟），预约号 {appointment_id}。",
+                            ).format(appointment_id=appt["id"], **appt)
+                            cur_state["completed"] = True
+                        except APIError as exc:
+                            tool_calls.append(
+                                {
+                                    "tool": "book_appointment",
+                                    "args": {"start_at": start_at, "service": service_name},
+                                    "error": exc.message,
+                                    "status": "error",
+                                }
+                            )
+                            if exc.code == "SLOT_CONFLICT":
+                                open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
+                                cur_state["awaiting_slot"] = "time"
+                                slots.pop("time", None)
+                                reply = f"抱歉，{start_at} 已被占用。当天临近空闲时段有：{open_str}，您想改约哪个时间？"
+                            else:
+                                cur_state["awaiting_slot"] = "time"
+                                slots.pop("time", None)
+                                reply = f"预约未能完成：{exc.message}。请重新选择营业时间内的时段。"
 
         else:
             reply = templates.get(
@@ -969,11 +1140,18 @@ class DialogueBrain:
                 "抱歉我没完全听清。您可以说“预约明天下午三点剪头发”、“改期”、“取消预约”、“查工单 TK-1001”或“转人工”。",
             )
 
+        caller_context = get_caller_context(
+            conn,
+            customer_name=slots.get("customer_name") or caller_name,
+            phone=slots.get("phone") or caller_phone,
+        )
+
         return {
             "reply": reply,
             "intent": intent,
             "tool_calls": tool_calls,
             "state": cur_state,
+            "caller_context": caller_context,
             "should_end": should_end,
             "send_digits": send_digits,
             "play_url": play_url,
