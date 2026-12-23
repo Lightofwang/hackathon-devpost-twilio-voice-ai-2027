@@ -27,11 +27,11 @@ Then open **http://127.0.0.1:8000** in your browser:
 
 ### Verify Automated Tests & Controlled Experiment
 ```bash
-# 1. Run full unit & integration test suite (22 tests)
+# 1. Run full unit & integration test suite (25 tests)
 python3 -m unittest discover -s tests -v
 
-# 2. Run the 3-way controlled experiment (Stateless Baseline vs. Guarded 1-Turn Baseline vs. CallDesk on 36 scenarios)
+# 2. Run the 3-way controlled experiment (Stateless Baseline vs. Guarded 1-Turn Baseline vs. CallDesk on 50 scenarios)
 python3 experiment.py
 ```
 
-Look at the experiment output for the **88.9% vs. 63.9% vs. 50.0%** completion gain (100% multi-turn retention, 100% recovery & disambiguation rate, 0 constraint/idempotency violations, 0 PII leaks, $0.00 cost) and the **4 honestly disclosed OOD stress failures** (`S33`–`S36`).
+Look at the experiment output for the **88.0% vs. 50.0% vs. 38.0%** completion gain (100% multi-turn retention, 100% recovery & disambiguation rate, 100% context/lookup/takeover accuracy, 0 constraint/idempotency violations, 0 PII leaks, $0.00 cost, 1.729 ms P99 latency) and the **6 honestly disclosed OOD stress failures** (`S33`–`S36`, `S49`–`S50`).

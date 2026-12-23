@@ -60,3 +60,34 @@ Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-twilio-voice-
 2. **Conflict proximity & closed-day next-open recommendations**: `check_availability` computes `next_available` when a day is closed or full, and `_format_open_slots` ranks nearby alternatives around the requested time.
 3. **Richer CN/EN NLU & sequential compound clauses**: Added negated weekday exclusion (`除了周X以外`), workday/weekend resolution, quarter-hour/English time phrasing, Chinese-adjacent `APT-`/`TK-` ID matching, and sequential clause execution (`_split_compound_clauses`).
 4. **Twilio webhook verification & UI polish**: Added `compute_twilio_signature` / `verify_twilio_signature` in [app/twilio_relay.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/twilio_relay.py), outbound `appointment_id` 404 check, logs KPI strip, and one-click calendar reminder outbound trigger in [static/index.html](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/static/index.html) and [static/app.js](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/static/app.js).
+
+## 6. Improvement Round Record (2026-12-23 · 25 Tests Passing)
+
+### Features Added / Expanded
+- **Live WebSocket takeover, AI resume & SSE session hub** ([app/main.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/main.py), [app/twilio_relay.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/twilio_relay.py), [app/models.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/models.py), [app/db.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/db.py)): Completed and hardened the interrupted round's `RelaySessionManager`, `GET /api/calls/active`, `GET /api/calls/events` (SSE), `POST /api/calls/{call_id}/resume`, `hold_ai` silent-recording flag on `/intervene`, and `caller_context` repeat-caller enrichment (building on `254ac3e`).
+  - **Bugs found & fixed**: (1) `get_call_detail` previously sanitized `slots["phone"]` into `***4321` *before* calling `get_caller_context`, breaking normalized-phone repeat-caller matching; fixed to query on raw slots and sanitize only the HTTP response. (2) `record_brain_turn` could overwrite `state_json.taken_over` with a stale snapshot during concurrent `/intervene` or `/resume` requests (causing a real WebSocket test hang); fixed by preserving persisted `taken_over` inside the write transaction and adding `PRAGMA busy_timeout = 3000`.
+  - **Mid-booking self-correction guard** ([app/brain.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/brain.py)): Discovered via the expanded experiment that short utterances like `"不对，改到后天下午四点"` or `"换成深度洗护"` while `awaiting_slot == "customer_name"` were falsely accepted as the caller's name. Tightened the bare-name follow-up guard to reject utterances containing date/time/service/preference/correction markers (regression test in `test_appointment_lookup_self_correction_and_slot_preference`).
+
+### Controlled Experiment Change (Before → After)
+- Expanded [experiment.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/experiment.py) from **36 → 50 scenarios** (+12 `lookup_context_takeover` scenarios `S37`–`S48` + 2 hard OOD stress cases `S49`–`S50`), tightened `S49` so double-negation service exclusion is scored honestly (not falsely passed), and added **two measured metrics**: **Context, Lookup & Takeover Rate** and **P99 Turn Latency (ms)**.
+
+| Metric | Before (36 Scenarios) | After (50 Scenarios) | Baselines (50 Scenarios: Stateless / Guarded 1-Turn) |
+| --- | --- | --- | --- |
+| End-to-End Task Completion | 32/36 (88.9%) | **44/50 (88.0%)** | 19/50 (38.0%) / 25/50 (50.0%) |
+| Multi-Turn Slot Retention | 6/6 (100.0%) | **6/6 (100.0%)** | 2/6 (33.3%) / 2/6 (33.3%) |
+| Recovery & Disambiguation | 6/6 (100.0%) | **6/6 (100.0%)** | 2/6 (33.3%) / 4/6 (66.7%) |
+| Context, Lookup & Takeover | N/A (new metric) | **12/12 (100.0%)** | 1/12 (8.3%) / 1/12 (8.3%) |
+| Constraint / Idempotency Violations | 0 | **0** | 9 / 1 |
+| Raw Phone PII Leaks | 0 | **0** | 3 / 0 |
+| Latency (Mean / P95 / P99 ms) | 0.779 / 1.207 / N/A | **0.711 / 1.221 / 1.729** | 0.307/0.403/4.436 / 0.323/0.65/0.697 |
+| External LLM/API Cost | $0.00 | **$0.00** | $0.00 / $0.00 |
+
+### Design & Multi-View Structure Problems Fixed
+Audited `before-home.png` and every post-change view via headless Chromium (`1440×900` and `390×844` mobile) while preserving CallDesk's slate/cobalt/emerald visual identity and using zero emoji (inline SVG icons with uniform 1.75px stroke):
+1. **Single dense 3-column homepage → 5-view SPA (`概览` → `通话台` → `预约日历` → `通话记录` → `设置`)**: Added an airy asymmetric-split landing view ([docs/screenshot-home.png](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/docs/screenshot-home.png)) with a clearly labeled demo call-flow preview, live DB counts, 3 open typographic workflow steps, and the 50-scenario experiment ledger fitting cleanly above the fold at `1440×900`.
+2. **Phone input overflow in Call Desk**: `.form-grid-2` lacked `min-width: 0`, causing the caller phone input (`13800138000`) to overflow out of the left panel into the center gutter. Fixed with `minmax(0, ...)` grid tracks and `min-width: 0` across all inputs and cards, and split the overloaded left panel into `模拟来电 | 外呼触发` sub-tabs alongside the new SSE `实时会话队列` rail, `来电客户画像` block, and `恢复 AI` button.
+3. **Settings weekday checkboxes, view fade, and mobile nav scrollbar**: Excluded checkboxes from `.field input { width: 100% }` so Mon–Sun render inline, added aligned column headers above `服务项目配置`, removed `opacity: 0` initial view animation so views render crisp immediately (and applied initial hash nav active state before async `init()` fetches), collapsed mobile live snapshot to 2×2, and replaced the mobile horizontal nav scrollbar with clean wrapping.
+
+### Honest Failures & Cost Disclosure
+- **6 OOD rule-engine failures (`S33`–`S36`, `S49`–`S50`)**: Vague non-clock time (`傍晚下班后左右`), simultaneous 2-person booking, forgotten caller identity & appointment ID, weather-conditional rescheduling, double-negation service exclusion (`别约洗头也别约剪发`), and back-to-back dual-service duration chaining (`剪发和深度洗护连着一起做`).
+- **Cost & live telephony**: All tests and controlled experiments ran offline at **$0.00** external API cost; real Twilio PSTN dialing and live paid LLM comparisons were not executed in this offline environment.

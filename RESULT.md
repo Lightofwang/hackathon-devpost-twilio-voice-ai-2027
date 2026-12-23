@@ -34,6 +34,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 - **Phase 3 自动化测试**：运行 `python3 -m unittest discover -s tests -v`（覆盖 [tests/test_brain.py](tests/test_brain.py)、[tests/test_tools.py](tests/test_tools.py)、[tests/test_api.py](tests/test_api.py)）：
   - **测试结果**：`Ran 19 tests in 0.386s — OK`（19/19 全部通过，0 失败，0 跳过）。
 - **Retrofit 覆盖率审计与对照实验验收**：
-  - 完成全量 Spec 审计并修复局部缺口（ConversationRelay `play`/`sendDigits` 指令、LLM fenced-JSON 解析与槽位合并、中文紧邻 ISO 日期与裸姓名追问、`book`/`reschedule`/`PATCH`/`settings` 一致性校验、资源路径 ID 格式 400 校验（`GET /api/calls/{call_id}`、`PATCH`/`DELETE /api/appointments/{id}`、`GET /api/tickets/{ticket_id}` 对占位符或非法 ID 返回 `400 INVALID_*_ID`，对合法格式但不存在的 ID 保持 `404`）、通话记录前端分页、以及 `run.json` 启动清单），[COVERAGE.md](COVERAGE.md) 剩余不完整项为 **0**。
-  - 运行 `python3 experiment.py` 完成 24 场景对照实验：CallDesk 端到端完成率 **21/24 (87.5%)** vs. 基线 **13/24 (54.2%)**，多轮保持率 **100.0%** vs. **25.0%**，冲突/幂等违规 **0** vs. **6**，PII 泄露 **0** vs. **3**，外部费用 **$0.00**（并如实披露 `S20`–`S22` 3 个复杂自然语言边界失败）。
+  - 完成全量 Spec 审计并修复局部缺口（ConversationRelay `play`/`sendDigits` 指令、LLM fenced-JSON 解析与槽位合并、中文紧邻 ISO 日期与裸姓名追问、`book`/`reschedule`/`PATCH`/`settings` 一致性校验、资源路径 ID 格式 400 校验、通话记录前端分页、以及 `run.json` 启动清单），[COVERAGE.md](COVERAGE.md) 剩余不完整项为 **0**。
+  - 2026-12-23 深化轮次：完成实时 WebSocket 人工接管、暂停/恢复 AI（`POST /api/calls/{call_id}/resume`）、SSE 会话队列（`GET /api/calls/active`、`GET /api/calls/events`）及回头客画像修复（含并发写 `taken_over` 竞态修复与中途改口防误识别）；将 [experiment.py](experiment.py) 扩充至 **50 场景**（新增 `Context, Lookup & Takeover Rate` 与 P99 延迟），实测端到端完成率 **44/50 (88.0%)** vs. 单轮校验 **25/50 (50.0%)** vs. 无状态 **19/50 (38.0%)**，上下文与接管 **12/12 (100.0%)**，违规 **0**、PII 泄露 **0**、费用 **$0.00**（诚实披露 6 个 OOD 边界用例 `S33`–`S36`、`S49`–`S50`）；将前端拆分为 5 视图 SPA（新增 `概览` 首页并截图至 [docs/screenshot-home.png](docs/screenshot-home.png)），修复通话台号码框溢出与设置页复选框排版问题。
+  - 自动化测试：`python3 -m unittest discover -s tests` → **25/25 全部通过**。
   - 验证通过 [run.json](run.json) 启动 `uvicorn app.main:app` 并健康检查 `/api/health` 返回 `200 OK`。
