@@ -1,4 +1,4 @@
-"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 36 scenarios.
+"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 50 scenarios.
 
 Usage:
     python3 experiment.py
@@ -47,10 +47,10 @@ class Scenario:
     caller_name: str
     caller_phone: str
     turns: list[str]
-    expected_outcome: str  # booked | cancelled | conflict_blocked | hours_blocked | ticket_ok | ticket_missing | escalated | info | fallback | idempotent_single | disambiguated_cancel
+    expected_outcome: str  # booked | cancelled | conflict_blocked | hours_blocked | ticket_ok | ticket_missing | escalated | info | fallback | idempotent_single | disambiguated_cancel | appt_lookup_ok | appt_lookup_missing | repeat_context_ok | booked_on_day_after | booked_service_wash | booked_earliest | booked_latest | takeover_held | takeover_resumed
     check_pii: bool = False
     repeat_last_turn: bool = False
-    setup_kind: str = ""  # optional DB pre-setup: "multi_appt" | "closed_tomorrow" | "seeded_phone_norm"
+    setup_kind: str = ""  # optional DB pre-setup: "multi_appt" | "closed_tomorrow" | "seeded_phone_norm" | "takeover_hold" | "takeover_resume"
 
 
 def build_scenarios(today: date) -> list[Scenario]:
@@ -94,13 +94,29 @@ def build_scenarios(today: date) -> list[Scenario]:
         Scenario("S28", "core_intents", "Out-of-domain chitchat hits fallback", "访客", "", ["今天天气真不错呀"], "fallback"),
         Scenario("S29", "core_intents", "Compound utterance: cancel APT-DEMO01 + book tomorrow 17:00", "王强", "", ["先帮我取消APT-DEMO01再顺便约明天下午五点洗头"], "booked"),
         Scenario("S30", "core_intents", "Negated weekday constraint ('除了周三以外的工作日')", "孙丽", "", ["除了周三以外的工作日早上十点剪头发"], "booked"),
-        # 7. Mixed EN/CN & remaining OOD stress limits (6)
+        # 7. Mixed EN/CN & remaining OOD stress limits (8)
         Scenario("S31", "mixed_and_ood", "English half-past-3 booking", "Bob", "", [f"Book a haircut on {day_3} at half past 3"], "booked"),
         Scenario("S32", "mixed_and_ood", "Weekend keyword booking", "周末客", "", ["我想预约周末下午两点剪头发"], "booked"),
         Scenario("S33", "mixed_and_ood", "OOD: Vague non-clock time ('傍晚下班后左右')", "刘洋", "", ["我想约明天傍晚下班后左右剪头发"], "booked"),
         Scenario("S34", "mixed_and_ood", "OOD: Simultaneous group booking for two people", "团建客", "", ["帮我和我朋友明天下午两点一起约两位师傅剪头发"], "booked"),
         Scenario("S35", "mixed_and_ood", "OOD: Forgotten caller identity & appointment ID", "失忆客", "", ["我忘了用哪个名字也忘了单号，帮我改一下预约"], "cancelled"),
         Scenario("S36", "mixed_and_ood", "OOD: Conditional weather-dependent rescheduling", "天气客", "", ["如果明天下雨的话就帮我改到后天下午三点"], "booked"),
+        # 8. Appointment lookup, caller context, self-correction, slot preference & takeover (12)
+        Scenario("S37", "lookup_context_takeover", "Lookup appointment by explicit ID APT-DEMO02", "访客", "", ["查一下预约 APT-DEMO02"], "appt_lookup_ok"),
+        Scenario("S38", "lookup_context_takeover", "Lookup appointment via normalized phone +86-138-0000-4321", "访客", "+86-138-0000-4321", ["帮我查一下我的预约"], "appt_lookup_ok", check_pii=True),
+        Scenario("S39", "lookup_context_takeover", "English appointment lookup by phone", "Guest", "13800004321", ["Check my appointment"], "appt_lookup_ok", check_pii=True),
+        Scenario("S40", "lookup_context_takeover", "Missing appointment ID APT-NOPE99 handled gracefully", "访客", "", ["查一下预约 APT-NOPE99"], "appt_lookup_missing"),
+        Scenario("S41", "lookup_context_takeover", "2-turn appointment lookup (ask ID then supply)", "访客", "", ["帮我查一下我的预约", "APT-DEMO02"], "appt_lookup_ok"),
+        Scenario("S42", "lookup_context_takeover", "Repeat-caller context matched via normalized phone without PII leak", "访客", "+86-138-0000-4321", ["你们几点开门？"], "repeat_context_ok", check_pii=True),
+        Scenario("S43", "lookup_context_takeover", "Mid-booking date/time self-correction before name", "访客", "", ["我想预约明天下午三点剪头发", "不对，改到后天下午四点", "林辰"], "booked_on_day_after"),
+        Scenario("S44", "lookup_context_takeover", "Mid-booking service self-correction before name", "访客", "", ["我想预约明天下午两点剪头发", "换成深度洗护", "苏宁"], "booked_service_wash"),
+        Scenario("S45", "lookup_context_takeover", "Relative slot preference: earliest morning slot", "早起客", "", ["我想预约明天上午最早的空档剪头发"], "booked_earliest"),
+        Scenario("S46", "lookup_context_takeover", "Relative slot preference: latest slot for deep wash", "晚间客", "", ["我想预约明天最晚的深度洗护"], "booked_latest"),
+        Scenario("S47", "lookup_context_takeover", "Human takeover holds AI silence and blocks unintended booking", "接管客", "", ["我想预约明天", "那就下午三点剪头发"], "takeover_held", setup_kind="takeover_hold"),
+        Scenario("S48", "lookup_context_takeover", "Human takeover then resume restores automated AI replies", "恢复AI客", "", ["我想预约明天", "你们几点关门"], "takeover_resumed", setup_kind="takeover_resume"),
+        # Additional OOD multi-constraint stress cases (2)
+        Scenario("S49", "mixed_and_ood", "OOD: Double-negation service exclusion ('别约洗头也别约剪发')", "排除客", "", ["明天下午两点帮我约一下但别约洗头也别约剪发"], "booked_excluding_wash_cut"),
+        Scenario("S50", "mixed_and_ood", "OOD: Back-to-back dual-service duration chaining", "连做客", "", ["我想把剪发和深度洗护连着一起做，明天下午两点"], "booked"),
     ]
 
 
@@ -317,6 +333,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
     multi_turn_passed = 0
     recovery_total = 0
     recovery_passed = 0
+    context_total = 0
+    context_passed = 0
     constraint_violations = 0
     pii_leaks = 0
     failures: list[dict[str, str]] = []
@@ -329,6 +347,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
             multi_turn_total += 1
         if sc.category == "recovery_disambig" or sc.id in ("S11", "S12"):
             recovery_total += 1
+        if sc.category == "lookup_context_takeover":
+            context_total += 1
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tmp.close()
@@ -368,6 +388,13 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
 
                 for idx, utt in enumerate(turn_sequence, start=1):
                     turn_num = idx if not (sc.repeat_last_turn and idx == len(turn_sequence)) else idx - 1
+                    if idx == 2 and sc.setup_kind in ("takeover_hold", "takeover_resume"):
+                        if mode == "calldesk":
+                            state = dict(state)
+                            state["taken_over"] = True
+                            if sc.setup_kind == "takeover_resume":
+                                # Simulate shop owner releasing the call back to AI before caller speaks again
+                                state["taken_over"] = False
                     t0 = time.perf_counter()
                     if mode == "calldesk":
                         assert brain is not None
@@ -383,6 +410,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         state = last_res["state"]
                         last_res["tool_calls"] = sanitize_phone_fields(last_res["tool_calls"])
                         last_res["state"] = sanitize_phone_fields(last_res["state"])
+                        if "caller_context" in last_res:
+                            last_res["caller_context"] = sanitize_phone_fields(last_res["caller_context"])
                     else:
                         assert baseline is not None
                         last_res = baseline.process_turn(
@@ -462,6 +491,58 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                     ok = last_res.get("intent") == "escalate" and after_tickets == before_tickets + 1
                 elif sc.expected_outcome == "fallback":
                     ok = last_res.get("intent") == "fallback"
+                elif sc.expected_outcome == "appt_lookup_ok":
+                    ok = last_res.get("intent") == "lookup_appointment" and "APT-DEMO02" in last_res.get("reply", "")
+                elif sc.expected_outcome == "appt_lookup_missing":
+                    ok = last_res.get("intent") == "lookup_appointment" and (
+                        "未查到" in last_res.get("reply", "") or "未找到" in last_res.get("reply", "")
+                    )
+                elif sc.expected_outcome == "repeat_context_ok":
+                    ctx = last_res.get("caller_context") or {}
+                    appts = ctx.get("appointments") or []
+                    ok = (
+                        last_res.get("intent") == "business_hours"
+                        and bool(ctx.get("is_repeat_caller"))
+                        and any(a.get("id") == "APT-DEMO02" for a in appts)
+                    )
+                elif sc.expected_outcome == "booked_on_day_after":
+                    row = conn.execute(
+                        "SELECT start_at, status FROM appointments WHERE customer_name = '林辰' AND status = 'booked'"
+                    ).fetchone()
+                    ok = bool(row and row["start_at"] == f"{day_after_str}T16:00") and overlaps == 0 and hours_viol == 0
+                elif sc.expected_outcome == "booked_service_wash":
+                    row = conn.execute(
+                        "SELECT service, start_at FROM appointments WHERE customer_name = '苏宁' AND status = 'booked'"
+                    ).fetchone()
+                    ok = bool(row and row["service"] == "深度洗护" and row["start_at"] == f"{tomorrow_str}T14:00") and overlaps == 0
+                elif sc.expected_outcome == "booked_earliest":
+                    row = conn.execute(
+                        "SELECT start_at FROM appointments WHERE customer_name = '早起客' AND status = 'booked'"
+                    ).fetchone()
+                    ok = bool(row and row["start_at"] == f"{tomorrow_str}T09:00") and overlaps == 0
+                elif sc.expected_outcome == "booked_latest":
+                    row = conn.execute(
+                        "SELECT start_at, service FROM appointments WHERE customer_name = '晚间客' AND status = 'booked'"
+                    ).fetchone()
+                    # 深度洗护 is 45 min, close is 18:00 -> latest start is 17:15 (step 30 min -> 17:00)
+                    ok = bool(row and row["service"] == "深度洗护" and row["start_at"] == f"{tomorrow_str}T17:00") and overlaps == 0
+                elif sc.expected_outcome == "takeover_held":
+                    ok = (
+                        bool(last_res.get("taken_over"))
+                        and last_res.get("reply", "") == ""
+                        and after_appts == before_appts
+                    )
+                elif sc.expected_outcome == "takeover_resumed":
+                    ok = (
+                        not bool(last_res.get("taken_over"))
+                        and last_res.get("intent") == "business_hours"
+                        and "18:00" in last_res.get("reply", "")
+                    )
+                elif sc.expected_outcome == "booked_excluding_wash_cut":
+                    row = conn.execute(
+                        "SELECT service FROM appointments WHERE customer_name = '排除客' AND status = 'booked'"
+                    ).fetchone()
+                    ok = bool(row and row["service"] not in ("剪发造型", "深度洗护")) and overlaps == 0
 
                 if ok:
                     passed += 1
@@ -470,6 +551,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         multi_turn_passed += 1
                     if sc.category == "recovery_disambig" or sc.id in ("S11", "S12"):
                         recovery_passed += 1
+                    if sc.category == "lookup_context_takeover":
+                        context_passed += 1
                 else:
                     failures.append(
                         {
@@ -498,6 +581,9 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
         "recovery_passed": recovery_passed,
         "recovery_total": recovery_total,
         "recovery_rate_pct": round(100.0 * recovery_passed / recovery_total, 1) if recovery_total else 0.0,
+        "context_passed": context_passed,
+        "context_total": context_total,
+        "context_rate_pct": round(100.0 * context_passed / context_total, 1) if context_total else 0.0,
         "constraint_violations": constraint_violations,
         "pii_leaks": pii_leaks,
         "total_turns": len(latencies_ms),
@@ -547,6 +633,12 @@ def main() -> None:
         + f"{cd['recovery_passed']}/{cd['recovery_total']} ({cd['recovery_rate_pct']}%)".ljust(18)
     )
     print(
+        f"{'Context, Lookup & Takeover Rate':<34} | "
+        f"{b1['context_passed']}/{b1['context_total']} ({b1['context_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['context_passed']}/{b2['context_total']} ({b2['context_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['context_passed']}/{cd['context_total']} ({cd['context_rate_pct']}%)".ljust(18)
+    )
+    print(
         f"{'Constraint/Idempotency Violations':<34} | "
         f"{b1['constraint_violations']:<18} | {b2['constraint_violations']:<18} | {cd['constraint_violations']:<18}"
     )
@@ -555,10 +647,10 @@ def main() -> None:
         f"{b1['pii_leaks']:<18} | {b2['pii_leaks']:<18} | {cd['pii_leaks']:<18}"
     )
     print(
-        f"{'Mean / P95 Turn Latency (ms)':<34} | "
-        f"{b1['mean_latency_ms']} / {b1['p95_latency_ms']}".ljust(18) + " | "
-        + f"{b2['mean_latency_ms']} / {b2['p95_latency_ms']}".ljust(18) + " | "
-        + f"{cd['mean_latency_ms']} / {cd['p95_latency_ms']}".ljust(18)
+        f"{'Mean / P95 / P99 Latency (ms)':<34} | "
+        f"{b1['mean_latency_ms']}/{b1['p95_latency_ms']}/{b1['p99_latency_ms']}".ljust(18) + " | "
+        + f"{b2['mean_latency_ms']}/{b2['p95_latency_ms']}/{b2['p99_latency_ms']}".ljust(18) + " | "
+        + f"{cd['mean_latency_ms']}/{cd['p95_latency_ms']}/{cd['p99_latency_ms']}".ljust(18)
     )
     print(
         f"{'External API Cost ($)':<34} | "

@@ -328,6 +328,19 @@ class TestDialogueBrain(unittest.TestCase):
             self.assertEqual(h1["reply"], "")
             self.assertTrue(h1["taken_over"])
 
+            # 5. Mid-booking self-correction while awaiting customer_name must not hijack the name slot
+            ensure_call_record(conn, "CALL-TEST11", "访客", "****", "inbound", "local")
+            c1 = self.brain.process_turn(conn, "CALL-TEST11", "我想预约明天下午三点剪头发", state={}, caller_name="访客", turn_index=1)
+            self.assertEqual(c1["state"]["awaiting_slot"], "customer_name")
+            c2 = self.brain.process_turn(conn, "CALL-TEST11", "不对，改到后天下午四点半", state=c1["state"], caller_name="访客", turn_index=2)
+            self.assertEqual(c2["intent"], "book")
+            self.assertFalse(c2["state"]["completed"])
+            self.assertEqual(c2["state"]["awaiting_slot"], "customer_name")
+            c3 = self.brain.process_turn(conn, "CALL-TEST11", "林辰", state=c2["state"], caller_name="访客", turn_index=3)
+            self.assertTrue(c3["state"]["completed"])
+            self.assertIn(f"{day_after}T16:30", c3["reply"])
+            self.assertIn("林辰", c3["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

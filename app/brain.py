@@ -713,12 +713,34 @@ class DialogueBrain:
             and intent == prev_intent
             and not found_name
             and not ids_phone["appointment_id"]
+            and not found_date
+            and not found_time
+            and not found_service
+            and not time_pref
         ):
             cleaned = utterance.strip(" ，。,.!！")
             if (
                 1 < len(cleaned) <= 16
                 and not any(ch.isdigit() for ch in cleaned)
-                and not any(kw in cleaned for kw in ("预约", "改期", "取消", "工单", "人工", "营业"))
+                and not any(
+                    kw in cleaned
+                    for kw in (
+                        "预约",
+                        "改期",
+                        "改到",
+                        "改成",
+                        "换成",
+                        "不对",
+                        "我说的是",
+                        "算了",
+                        "取消",
+                        "工单",
+                        "人工",
+                        "营业",
+                        "查询",
+                        "查一下",
+                    )
+                )
             ):
                 found_name = cleaned
 
