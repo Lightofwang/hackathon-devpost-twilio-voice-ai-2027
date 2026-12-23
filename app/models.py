@@ -35,6 +35,7 @@ class InterveneRequest(BaseModel):
     agent_name: str = Field(default="店长人工坐席", max_length=64)
     message: str = Field(..., min_length=1, max_length=1000)
     outcome: Optional[str] = Field(default=None, max_length=32)
+    hold_ai: bool = Field(default=True)
 
 
 class AppointmentCreateRequest(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -28,9 +29,108 @@ OUTCOME_BY_INTENT = {
     "reschedule": "rescheduled",
     "cancel": "cancelled",
     "lookup_ticket": "ticket_lookup",
+    "lookup_appointment": "appointment_lookup",
     "business_hours": "info",
     "escalate": "escalated",
 }
+
+
+class RelaySessionManager:
+    """Tracks active ConversationRelay WebSocket sessions and SSE console subscribers."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def register(
+        self,
+        call_id: str,
+        websocket: WebSocket,
+        caller_name: str = "语音来电",
+        phone_masked: str = "****",
+        mode: str = "local",
+    ) -> None:
+        self._sessions[call_id] = {
+            "ws": websocket,
+            "call_id": call_id,
+            "caller_name": caller_name,
+            "phone_masked": phone_masked,
+            "mode": mode,
+            "taken_over": False,
+            "connected_at": utc_now_iso(),
+        }
+
+    def rename(self, old_call_id: str, new_call_id: str, caller_name: str, phone_masked: str) -> None:
+        existing = self._sessions.pop(old_call_id, None)
+        if existing:
+            existing["call_id"] = new_call_id
+            existing["caller_name"] = caller_name
+            existing["phone_masked"] = phone_masked
+            self._sessions[new_call_id] = existing
+
+    def update_meta(self, call_id: str, caller_name: Optional[str] = None, phone_masked: Optional[str] = None) -> None:
+        sess = self._sessions.get(call_id)
+        if not sess:
+            return
+        if caller_name:
+            sess["caller_name"] = caller_name
+        if phone_masked:
+            sess["phone_masked"] = phone_masked
+
+    def unregister(self, call_id: str, websocket: WebSocket) -> None:
+        sess = self._sessions.get(call_id)
+        if sess and sess.get("ws") is websocket:
+            self._sessions.pop(call_id, None)
+
+    def set_taken_over(self, call_id: str, flag: bool) -> None:
+        sess = self._sessions.get(call_id)
+        if sess:
+            sess["taken_over"] = flag
+
+    def list_active(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "call_id": s["call_id"],
+                "caller_name": s["caller_name"],
+                "phone_masked": s["phone_masked"],
+                "mode": s["mode"],
+                "taken_over": bool(s["taken_over"]),
+                "connected_at": s["connected_at"],
+            }
+            for s in self._sessions.values()
+        ]
+
+    async def send_live_text(self, call_id: str, text: str) -> bool:
+        sess = self._sessions.get(call_id)
+        if not sess:
+            return False
+        ws: WebSocket = sess["ws"]
+        try:
+            await ws.send_json({"type": "text", "token": text, "last": True})
+            return True
+        except Exception as exc:
+            logger.warning("Failed live WS push call_id=%s err=%s", call_id, exc)
+            return False
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(q)
+
+    def publish_event(self, event: dict[str, Any]) -> None:
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
 
 
 def ensure_call_record(
@@ -98,13 +198,14 @@ def record_brain_turn(
         """,
         (call_id, utterance, intent, now_iso),
     )
-    conn.execute(
-        """
-        INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
-        VALUES (?, 'agent', ?, ?, ?, ?)
-        """,
-        (call_id, turn_result["reply"], intent, json.dumps(tool_calls, ensure_ascii=False), now_iso),
-    )
+    if not turn_result.get("taken_over") and turn_result.get("reply"):
+        conn.execute(
+            """
+            INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+            VALUES (?, 'agent', ?, ?, ?, ?)
+            """,
+            (call_id, turn_result["reply"], intent, json.dumps(tool_calls, ensure_ascii=False), now_iso),
+        )
 
     intents = json.loads(row["intent_sequence"] or "[]")
     if intent and (not intents or intents[-1] != intent):
@@ -114,13 +215,19 @@ def record_brain_turn(
     all_tools.extend(tool_calls)
 
     new_outcome = row["outcome"]
-    if state.get("completed") and intent in OUTCOME_BY_INTENT:
-        new_outcome = OUTCOME_BY_INTENT[intent]
-    elif new_outcome == "in_progress" and intent == "fallback":
-        new_outcome = "fallback"
+    if not turn_result.get("taken_over"):
+        if state.get("completed") and intent in OUTCOME_BY_INTENT:
+            new_outcome = OUTCOME_BY_INTENT[intent]
+        elif new_outcome == "in_progress" and intent == "fallback":
+            new_outcome = "fallback"
 
     total_ms = int(row["duration_ms"] or 0) + max(1, elapsed_ms)
-    slots = state.get("slots", {})
+    persisted_state = json.loads(row["state_json"] or "{}")
+    merged_state = dict(state)
+    # Preserve authoritative takeover state written concurrently by /intervene or /resume
+    if "taken_over" in persisted_state:
+        merged_state["taken_over"] = bool(persisted_state["taken_over"])
+    slots = merged_state.get("slots", {})
     caller_name = slots.get("customer_name") or row["caller_name"]
     phone_masked = mask_phone(slots.get("phone")) if slots.get("phone") else row["phone_masked"]
 
@@ -138,7 +245,7 @@ def record_brain_turn(
             new_outcome,
             json.dumps(intents, ensure_ascii=False),
             json.dumps(all_tools, ensure_ascii=False),
-            json.dumps(state, ensure_ascii=False),
+            json.dumps(merged_state, ensure_ascii=False),
             total_ms,
             now_iso,
             call_id,
@@ -228,6 +335,8 @@ async def handle_twilio_voice_webhook(request: Request, config: AppConfig) -> Re
 
 async def _emit_relay_responses(websocket: WebSocket, call_id: str, res: dict[str, Any]) -> None:
     """Emit ConversationRelay text, optional play/sendDigits, and optional end commands."""
+    if res.get("taken_over"):
+        return
     await websocket.send_json({"type": "text", "token": res["reply"], "last": True})
     if res.get("play_url"):
         await websocket.send_json(
@@ -252,7 +361,41 @@ async def _emit_relay_responses(websocket: WebSocket, call_id: str, res: dict[st
         )
 
 
-async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain: DialogueBrain) -> None:
+def _publish_turn_event(
+    hub: Optional[RelaySessionManager],
+    call_id: str,
+    utterance: str,
+    res: dict[str, Any],
+    caller_name: str,
+    phone_masked: str,
+) -> None:
+    if not hub:
+        return
+    hub.publish_event(
+        {
+            "type": "turn",
+            "call_id": call_id,
+            "caller_name": caller_name,
+            "phone_masked": phone_masked,
+            "utterance": utterance,
+            "reply": res.get("reply", ""),
+            "intent": res.get("intent", ""),
+            "tool_calls": sanitize_phone_fields(res.get("tool_calls", [])),
+            "state": sanitize_phone_fields(res.get("state", {})),
+            "caller_context": sanitize_phone_fields(res.get("caller_context", {})),
+            "should_end": bool(res.get("should_end")),
+            "taken_over": bool(res.get("taken_over")),
+            "ts": utc_now_iso(),
+        }
+    )
+
+
+async def handle_relay_websocket(
+    websocket: WebSocket,
+    config: AppConfig,
+    brain: DialogueBrain,
+    hub: Optional[RelaySessionManager] = None,
+) -> None:
     """Handle Twilio ConversationRelay WebSocket lifecycle and JSON events."""
     await websocket.accept()
     call_id = generate_id("CALL")
@@ -269,6 +412,9 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
             direction="inbound",
             mode=config.mode,
         )
+    if hub:
+        hub.register(call_id, websocket, caller_name="语音来电", phone_masked="****", mode=config.mode)
+        hub.publish_event({"type": "call_started", "call_id": call_id, "caller_name": "语音来电", "phone_masked": "****", "ts": utc_now_iso()})
 
     try:
         while True:
@@ -288,6 +434,7 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                 param_name = str(custom_params.get("callerName") or "").strip()
                 masked = mask_phone(caller_phone)
                 display_name = param_name or f"来电 {masked}"
+                old_call_id = call_id
                 if call_sid:
                     candidate_id = f"CALL-{call_sid}"
                     with db_session(config.db_path) as conn:
@@ -301,6 +448,20 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                                 "UPDATE calls SET twilio_sid = ?, phone_masked = ?, caller_name = ? WHERE id = ?",
                                 (call_sid, masked, display_name, call_id),
                             )
+                if hub:
+                    if call_id != old_call_id:
+                        hub.rename(old_call_id, call_id, display_name, masked)
+                    else:
+                        hub.update_meta(call_id, display_name, masked)
+                    hub.publish_event(
+                        {
+                            "type": "call_started",
+                            "call_id": call_id,
+                            "caller_name": display_name,
+                            "phone_masked": masked,
+                            "ts": utc_now_iso(),
+                        }
+                    )
                 logger.info("WS setup call_id=%s phone=%s", call_id, masked)
 
             elif event_type == "interrupt":
@@ -311,6 +472,10 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                     conn.execute(
                         "INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts) VALUES (?, 'system', ?, 'interrupt', '[]', ?)",
                         (call_id, f"[barge-in interrupt] {interrupted_text}".strip(), utc_now_iso()),
+                    )
+                if hub:
+                    hub.publish_event(
+                        {"type": "interrupt", "call_id": call_id, "text": interrupted_text, "ts": utc_now_iso()}
                     )
 
             elif event_type == "dtmf":
@@ -330,19 +495,23 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                 turn_index += 1
                 t0 = time.monotonic()
                 with db_session(config.db_path) as conn:
-                    row = conn.execute("SELECT state_json FROM calls WHERE id = ?", (call_id,)).fetchone()
+                    row = conn.execute("SELECT state_json, caller_name, phone_masked FROM calls WHERE id = ?", (call_id,)).fetchone()
                     state = json.loads(row["state_json"]) if row and row["state_json"] else {}
+                    c_name = row["caller_name"] if row else "语音来电"
                     res = brain.process_turn(
                         conn,
                         call_id=call_id,
                         utterance=mapped,
                         state=state,
+                        caller_name=c_name,
                         caller_phone=caller_phone,
                         turn_index=turn_index,
                     )
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     record_brain_turn(conn, call_id, f"[DTMF:{digit}] {mapped}", res, elapsed_ms)
+                    p_mask = row["phone_masked"] if row else mask_phone(caller_phone)
 
+                _publish_turn_event(hub, call_id, f"[DTMF:{digit}] {mapped}", res, c_name, p_mask)
                 await _emit_relay_responses(websocket, call_id, res)
 
             elif event_type == "prompt":
@@ -360,7 +529,7 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                 turn_index += 1
                 t0 = time.monotonic()
                 with db_session(config.db_path) as conn:
-                    row = conn.execute("SELECT state_json, caller_name FROM calls WHERE id = ?", (call_id,)).fetchone()
+                    row = conn.execute("SELECT state_json, caller_name, phone_masked FROM calls WHERE id = ?", (call_id,)).fetchone()
                     state = json.loads(row["state_json"]) if row and row["state_json"] else {}
                     caller_name = row["caller_name"] if row else None
                     res = brain.process_turn(
@@ -374,7 +543,11 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                     )
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     record_brain_turn(conn, call_id, utterance, res, elapsed_ms)
+                    p_mask = row["phone_masked"] if row else mask_phone(caller_phone)
 
+                if hub:
+                    hub.update_meta(call_id, res.get("state", {}).get("slots", {}).get("customer_name") or caller_name, p_mask)
+                _publish_turn_event(hub, call_id, utterance, res, caller_name or "语音来电", p_mask)
                 await _emit_relay_responses(websocket, call_id, res)
 
             elif event_type == "error":
@@ -387,6 +560,10 @@ async def handle_relay_websocket(websocket: WebSocket, config: AppConfig, brain:
                 "UPDATE calls SET ended_at = COALESCE(ended_at, ?) WHERE id = ?",
                 (utc_now_iso(), call_id),
             )
+    finally:
+        if hub:
+            hub.unregister(call_id, websocket)
+            hub.publish_event({"type": "call_ended", "call_id": call_id, "ts": utc_now_iso()})
 
 
 async def dispatch_outbound_call(

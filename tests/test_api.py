@@ -77,8 +77,11 @@ class TestCallDeskAPI(unittest.TestCase):
             json={"message": "店长已确认您的位置"},
         )
         self.assertEqual(intervene.status_code, 200)
+        self.assertFalse(intervene.json()["delivered_live"])
+        self.assertTrue(intervene.json()["taken_over"])
         detail2 = self.client.get(f"/api/calls/{call_id}").json()
         self.assertEqual(len(detail2["turns"]), 3)
+        self.assertIn("caller_context", detail2)
 
     def test_appointments_crud_availability_and_errors(self) -> None:
         avail = self.client.get(f"/api/availability?date={self.tomorrow}&service=剪发造型")
@@ -319,6 +322,115 @@ class TestCallDeskAPI(unittest.TestCase):
         finally:
             if os.path.exists(tmp2.name):
                 os.remove(tmp2.name)
+
+    def test_live_websocket_takeover_resume_and_hub_events(self) -> None:
+        hub = self.app.state.relay_hub
+        sub_q = hub.subscribe()
+        try:
+            twiml = self.client.post(
+                "/twilio/voice",
+                data={"CallSid": "CALIVE001", "From": "+86-138-0000-4321", "To": "+14155559999"},
+                headers={"Host": "calldesk.example.com"},
+            )
+            self.assertEqual(twiml.status_code, 200)
+
+            with self.client.websocket_connect("/ws/relay") as ws:
+                ws.send_json({"type": "setup", "callSid": "CALIVE001", "from": "+86-138-0000-4321"})
+
+                # Caller asks to check existing appointment -> repeat caller matched via normalized phone
+                ws.send_json({"type": "prompt", "voicePrompt": "帮我查一下我的预约", "last": True})
+                ai_reply = ws.receive_json()
+                self.assertEqual(ai_reply["type"], "text")
+                self.assertIn("APT-DEMO02", ai_reply["token"])
+
+                # Active call registry reflects the connected session
+                active = self.client.get("/api/calls/active").json()
+                self.assertGreaterEqual(active["total"], 1)
+                live_call = next(c for c in active["items"] if c["call_id"] == "CALL-CALIVE001")
+                self.assertFalse(live_call["taken_over"])
+
+                # Shop owner intervenes live -> pushes directly into active WebSocket and holds AI
+                intervene = self.client.post(
+                    "/api/calls/CALL-CALIVE001/intervene",
+                    json={"message": "周先生您好，我是店长，明天十点半已为您预留好洗护工位"},
+                )
+                self.assertEqual(intervene.status_code, 200)
+                self.assertTrue(intervene.json()["delivered_live"])
+                self.assertTrue(intervene.json()["taken_over"])
+                live_push = ws.receive_json()
+                self.assertEqual(live_push["type"], "text")
+                self.assertIn("我是店长", live_push["token"])
+
+                # While taken over, caller utterance is recorded without automated AI reply
+                ws.send_json({"type": "prompt", "voicePrompt": "好的谢谢店长", "last": True})
+                import time as _time
+                for _ in range(40):
+                    snap = self.client.get("/api/calls/CALL-CALIVE001").json()
+                    if any(t["text"] == "好的谢谢店长" for t in snap["turns"]):
+                        break
+                    _time.sleep(0.025)
+                snap = self.client.get("/api/calls/CALL-CALIVE001").json()
+                self.assertTrue(any(t["text"] == "好的谢谢店长" for t in snap["turns"]))
+                self.assertEqual(snap["turns"][-1]["speaker"], "caller")
+
+                # Resume AI托管 -> subsequent prompt gets automated AI reply again
+                resumed = self.client.post("/api/calls/CALL-CALIVE001/resume")
+                self.assertEqual(resumed.status_code, 200)
+                self.assertFalse(resumed.json()["taken_over"])
+
+                ws.send_json({"type": "prompt", "voicePrompt": "你们几点关门", "last": True})
+                resumed_reply = ws.receive_json()
+                self.assertEqual(resumed_reply["type"], "text")
+                self.assertIn("18:00", resumed_reply["token"])
+
+            # After WS close, active list is empty again
+            after_active = self.client.get("/api/calls/active").json()
+            self.assertEqual(after_active["total"], 0)
+
+            # Verify caller_context & full turn log persisted cleanly with zero raw phone leak
+            detail = self.client.get("/api/calls/CALL-CALIVE001").json()
+            self.assertTrue(detail["caller_context"]["is_repeat_caller"])
+            self.assertEqual(detail["caller_context"]["appointments"][0]["id"], "APT-DEMO02")
+            self.assertNotIn("13800004321", str(detail))
+            self.assertNotIn("138-0000-4321", str(detail))
+            self.assertEqual(detail["outcome"], "info")
+            self.assertIsNotNone(detail["ended_at"])
+            speakers = [t["speaker"] for t in detail["turns"]]
+            self.assertIn("system", speakers)
+
+            # Verify simulated takeover hold + resume lifecycle
+            sim = self.client.post(
+                "/api/calls/simulate",
+                json={"caller_name": "测试客", "utterance": "我想预约明天"},
+            ).json()
+            sim_id = sim["call_id"]
+            self.client.post(f"/api/calls/{sim_id}/intervene", json={"message": "店主接听中", "hold_ai": True})
+            held_turn = self.client.post(
+                "/api/calls/simulate",
+                json={"call_id": sim_id, "caller_name": "测试客", "utterance": "好的"},
+            ).json()
+            self.assertTrue(held_turn["taken_over"])
+            self.assertEqual(held_turn["reply"], "")
+            resumed_sim = self.client.post(f"/api/calls/{sim_id}/resume").json()
+            self.assertFalse(resumed_sim["taken_over"])
+            resumed_detail = self.client.get(f"/api/calls/{sim_id}").json()
+            self.assertEqual(resumed_detail["outcome"], "in_progress")
+            self.assertIsNone(resumed_detail["ended_at"])
+            after_resume = self.client.post(
+                "/api/calls/simulate",
+                json={"call_id": sim_id, "caller_name": "测试客", "utterance": "你们几点开门"},
+            ).json()
+            self.assertFalse(after_resume["taken_over"])
+            self.assertIn("09:00", after_resume["reply"])
+
+            # Verify hub published lifecycle events
+            events = []
+            while not sub_q.empty():
+                events.append(sub_q.get_nowait()["type"])
+            for expected in ("call_started", "turn", "intervene", "resumed", "call_ended"):
+                self.assertIn(expected, events)
+        finally:
+            hub.unsubscribe(sub_q)
 
 
 if __name__ == "__main__":

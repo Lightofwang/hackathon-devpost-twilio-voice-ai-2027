@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -10,7 +11,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.brain import DialogueBrain
@@ -34,11 +35,13 @@ from app.tools import (
     book_appointment,
     cancel_appointment,
     check_availability,
+    get_caller_context,
     lookup_ticket,
     normalize_start_at,
     resolve_service,
 )
 from app.twilio_relay import (
+    RelaySessionManager,
     dispatch_outbound_call,
     ensure_call_record,
     handle_relay_websocket,
@@ -68,6 +71,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     cfg = config or load_config()
     init_db(cfg.db_path, seed=True)
     brain = DialogueBrain(cfg)
+    hub = RelaySessionManager()
 
     application = FastAPI(
         title="CallDesk — Voice AI Agent & Dispatch Console",
@@ -75,6 +79,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     )
     application.state.config = cfg
     application.state.brain = brain
+    application.state.relay_hub = hub
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -121,7 +126,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @application.websocket("/ws/relay")
     async def ws_relay(websocket: WebSocket) -> None:
-        await handle_relay_websocket(websocket, cfg, brain)
+        await handle_relay_websocket(websocket, cfg, brain, hub=hub)
 
     @application.post("/api/calls/simulate")
     async def simulate_call(payload: SimulateCallRequest) -> dict[str, Any]:
@@ -157,15 +162,66 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             record_brain_turn(conn, call_id, payload.utterance.strip(), res, elapsed_ms)
 
+        clean_tools = sanitize_phone_fields(res["tool_calls"])
+        clean_state = sanitize_phone_fields(res["state"])
+        clean_ctx = sanitize_phone_fields(res.get("caller_context", {}))
+        hub.publish_event(
+            {
+                "type": "turn",
+                "call_id": call_id,
+                "caller_name": payload.caller_name.strip() or "访客",
+                "phone_masked": masked,
+                "utterance": payload.utterance.strip(),
+                "reply": res["reply"],
+                "intent": res["intent"],
+                "tool_calls": clean_tools,
+                "state": clean_state,
+                "caller_context": clean_ctx,
+                "should_end": res["should_end"],
+                "taken_over": bool(res.get("taken_over")),
+                "ts": utc_now_iso(),
+            }
+        )
         return {
             "call_id": call_id,
             "reply": res["reply"],
             "intent": res["intent"],
-            "tool_calls": sanitize_phone_fields(res["tool_calls"]),
-            "state": sanitize_phone_fields(res["state"]),
+            "tool_calls": clean_tools,
+            "state": clean_state,
+            "caller_context": clean_ctx,
             "should_end": res["should_end"],
+            "taken_over": bool(res.get("taken_over")),
             "mode": cfg.mode,
         }
+
+    @application.get("/api/calls/active")
+    async def list_active_calls() -> dict[str, Any]:
+        items = hub.list_active()
+        return {"items": items, "total": len(items)}
+
+    @application.get("/api/calls/events")
+    async def stream_call_events(request: Request) -> StreamingResponse:
+        async def event_stream():
+            q = hub.subscribe()
+            try:
+                hello = {"type": "hello", "active_calls": hub.list_active(), "ts": utc_now_iso()}
+                yield f"data: {json.dumps(hello, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                        yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"
+            finally:
+                hub.unsubscribe(q)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @application.post("/api/calls/outbound")
     async def outbound_call(payload: OutboundCallRequest) -> dict[str, Any]:
@@ -179,6 +235,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @application.post("/api/calls/{call_id}/intervene")
     async def intervene_call(call_id: str, payload: InterveneRequest) -> dict[str, Any]:
+        spoken = payload.message.strip()
         with db_session(cfg.db_path) as conn:
             row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
             if not row:
@@ -186,7 +243,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     raise APIError("INVALID_CALL_ID", f"通话 ID 格式无效: {call_id}", 400)
                 raise APIError("CALL_NOT_FOUND", f"未找到通话记录 {call_id}", 404)
             now_iso = utc_now_iso()
-            text = f"[{payload.agent_name} 人工接管] {payload.message.strip()}"
+            text = f"[{payload.agent_name} 人工接管] {spoken}"
             conn.execute(
                 """
                 INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
@@ -194,12 +251,62 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 """,
                 (call_id, text, now_iso),
             )
+            state = json.loads(row["state_json"] or "{}")
+            state["taken_over"] = bool(payload.hold_ai)
             new_outcome = payload.outcome or "escalated"
             conn.execute(
-                "UPDATE calls SET outcome = ?, ended_at = ? WHERE id = ?",
-                (new_outcome, now_iso, call_id),
+                "UPDATE calls SET outcome = ?, state_json = ?, ended_at = ? WHERE id = ?",
+                (new_outcome, json.dumps(state, ensure_ascii=False), now_iso, call_id),
             )
-        return {"call_id": call_id, "status": "intervened", "outcome": new_outcome, "message": text}
+
+        hub.set_taken_over(call_id, bool(payload.hold_ai))
+        delivered_live = await hub.send_live_text(call_id, spoken)
+        hub.publish_event(
+            {
+                "type": "intervene",
+                "call_id": call_id,
+                "message": text,
+                "spoken": spoken,
+                "delivered_live": delivered_live,
+                "taken_over": bool(payload.hold_ai),
+                "outcome": new_outcome,
+                "ts": utc_now_iso(),
+            }
+        )
+        return {
+            "call_id": call_id,
+            "status": "intervened",
+            "outcome": new_outcome,
+            "message": text,
+            "delivered_live": delivered_live,
+            "taken_over": bool(payload.hold_ai),
+        }
+
+    @application.post("/api/calls/{call_id}/resume")
+    async def resume_call_ai(call_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
+            if not row:
+                if not _is_valid_resource_id("call", call_id):
+                    raise APIError("INVALID_CALL_ID", f"通话 ID 格式无效: {call_id}", 400)
+                raise APIError("CALL_NOT_FOUND", f"未找到通话记录 {call_id}", 404)
+            now_iso = utc_now_iso()
+            state = json.loads(row["state_json"] or "{}")
+            state["taken_over"] = False
+            conn.execute(
+                "UPDATE calls SET state_json = ?, ended_at = NULL, outcome = CASE WHEN outcome = 'escalated' THEN 'in_progress' ELSE outcome END WHERE id = ?",
+                (json.dumps(state, ensure_ascii=False), call_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO call_turns (call_id, speaker, text, intent, tool_calls_json, ts)
+                VALUES (?, 'system', '[恢复 AI 自动托管]', 'resume_ai', '[]', ?)
+                """,
+                (call_id, now_iso),
+            )
+        hub.set_taken_over(call_id, False)
+        hub.publish_event({"type": "resumed", "call_id": call_id, "taken_over": False, "ts": utc_now_iso()})
+        return {"call_id": call_id, "status": "resumed", "taken_over": False}
 
     @application.get("/api/calls")
     async def list_calls(
@@ -258,6 +365,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 "SELECT speaker, text, intent, tool_calls_json, ts FROM call_turns WHERE call_id = ? ORDER BY id ASC",
                 (call_id,),
             ).fetchall()
+            raw_state = json.loads(row["state_json"] or "{}")
+            raw_slots = raw_state.get("slots") if isinstance(raw_state.get("slots"), dict) else {}
+            caller_ctx = get_caller_context(
+                conn,
+                customer_name=raw_slots.get("customer_name") or row["caller_name"],
+                phone=raw_slots.get("phone"),
+            )
+            parsed_state = sanitize_phone_fields(raw_state)
 
         turns = [
             {
@@ -279,7 +394,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "outcome": row["outcome"],
             "intent_sequence": json.loads(row["intent_sequence"] or "[]"),
             "tool_calls": sanitize_phone_fields(json.loads(row["tool_calls_json"] or "[]")),
-            "state": sanitize_phone_fields(json.loads(row["state_json"] or "{}")),
+            "state": parsed_state,
+            "caller_context": caller_ctx,
             "started_at": row["started_at"],
             "ended_at": row["ended_at"],
             "duration_ms": int(row["duration_ms"] or 0),
