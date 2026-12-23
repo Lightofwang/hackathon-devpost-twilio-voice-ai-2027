@@ -8,12 +8,15 @@
 
   const state = {
     activeCallId: null,
+    activeTakenOver: false,
     settings: null,
     health: null,
     callsPage: 1,
     callsPageSize: 20,
     callsTotal: 0,
     selectedDate: formatLocalDate(new Date(Date.now() + 86400000)),
+    activeSessions: [],
+    sseSource: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -47,21 +50,49 @@
       .replace(/"/g, "&quot;");
   }
 
-  // Navigation
-  document.querySelectorAll(".nav-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.view;
-      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
-      btn.classList.add("active");
-      $(`view-${target}`).classList.add("active");
+  function switchView(target) {
+    if (!$(`view-${target}`)) target = "overview";
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === target);
+    });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === `view-${target}`);
+    });
+    if (window.location.hash !== `#${target}`) {
+      history.replaceState(null, "", target === "overview" ? window.location.pathname : `#${target}`);
+    }
+    if (target === "overview") loadOverviewCounts();
+    if (target === "call-desk") {
+      refreshActiveSessions();
+      connectEventStream();
+    }
+    if (target === "calendar") loadCalendar();
+    if (target === "logs") {
+      loadCalls();
+      loadTickets();
+    }
+    if (target === "settings") loadSettings();
+  }
 
-      if (target === "calendar") loadCalendar();
-      if (target === "logs") {
-        loadCalls();
-        loadTickets();
-      }
-      if (target === "settings") loadSettings();
+  // Primary Navigation & CTA links
+  document.querySelectorAll(".nav-btn[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  document.querySelectorAll("[data-nav-target]").forEach((el) => {
+    el.addEventListener("click", () => switchView(el.dataset.navTarget));
+  });
+
+  // Sub-tabs in Call Desk left panel
+  document.querySelectorAll(".sub-tab[data-desk-tab]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const target = tab.dataset.deskTab;
+      document.querySelectorAll(".sub-tab").forEach((t) => {
+        const active = t === tab;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", String(active));
+      });
+      $("deskTabSim").classList.toggle("active", target === "sim");
+      $("deskTabOutbound").classList.toggle("active", target === "outbound");
     });
   });
 
@@ -84,6 +115,120 @@
     brainBadge.textContent = h.brain === "llm" ? "LLM 对话大脑" : "规则 + 状态机";
   }
 
+  // Overview Live DB Snapshot
+  async function loadOverviewCounts() {
+    try {
+      const [appts, calls, tickets, active] = await Promise.all([
+        api("/api/appointments"),
+        api("/api/calls?page=1&page_size=1"),
+        api("/api/tickets"),
+        api("/api/calls/active"),
+      ]);
+      const activeAppts = (appts.items || []).filter((a) => a.status !== "cancelled").length;
+      const openTickets = (tickets.items || []).filter((t) => t.status !== "resolved").length;
+      $("ovApptCount").textContent = String(activeAppts);
+      $("ovCallCount").textContent = String(calls.total ?? 0);
+      $("ovTicketCount").textContent = String(openTickets);
+      $("ovActiveCount").textContent = String(active.total ?? 0);
+    } catch {
+      // Keep placeholder dashes if offline during load
+    }
+  }
+
+  // SSE Live Sessions Hub
+  function renderLiveSessions() {
+    const items = state.activeSessions || [];
+    $("liveSessionsCount").textContent = `${items.length} 路在线`;
+    $("liveSessionsCount").className = items.length ? "pill pill-ok" : "pill pill-idle";
+    $("ovActiveCount").textContent = String(items.length);
+
+    const box = $("liveSessionsList");
+    if (!items.length) {
+      box.innerHTML = '<span class="hint-text">当前无实时 WebSocket 来电，可在下方发起本地模拟通话或外呼。</span>';
+      return;
+    }
+    box.innerHTML = items
+      .map(
+        (s) => `
+        <button type="button" class="live-session-chip" data-live-call="${escapeHtml(s.call_id)}">
+          <span>${escapeHtml(s.caller_name)} (${escapeHtml(s.phone_masked)})</span>
+          <span class="pill ${s.taken_over ? "pill-warn" : "pill-ok"}">${s.taken_over ? "已接管" : "AI 托管"}</span>
+        </button>
+      `
+      )
+      .join("");
+    box.querySelectorAll("[data-live-call]").forEach((btn) => {
+      btn.addEventListener("click", () => loadCallIntoDesk(btn.dataset.liveCall));
+    });
+  }
+
+  async function refreshActiveSessions() {
+    try {
+      const res = await api("/api/calls/active");
+      state.activeSessions = res.items || [];
+      renderLiveSessions();
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function connectEventStream() {
+    if (typeof EventSource === "undefined" || state.sseSource) return;
+    try {
+      const es = new EventSource("/api/calls/events");
+      state.sseSource = es;
+      es.onopen = () => {
+        $("sseStatusDot").classList.add("connected");
+      };
+      es.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.type === "hello") {
+            state.activeSessions = data.active_calls || [];
+            renderLiveSessions();
+          } else if (data.type === "call_started" || data.type === "call_ended" || data.type === "intervene" || data.type === "resumed") {
+            refreshActiveSessions();
+          } else if (data.type === "turn" && data.call_id === state.activeCallId && data.taken_over) {
+            renderCallerContext(data.caller_context);
+          }
+        } catch {
+          // ignore malformed keep-alive payload
+        }
+      };
+      es.onerror = () => {
+        $("sseStatusDot").classList.remove("connected");
+      };
+    } catch {
+      $("sseStatusDot").classList.remove("connected");
+    }
+  }
+
+  async function loadCallIntoDesk(callId) {
+    try {
+      const detail = await api(`/api/calls/${encodeURIComponent(callId)}`);
+      state.activeCallId = detail.id;
+      state.activeTakenOver = Boolean(detail.state?.taken_over);
+      $("activeCallId").textContent = detail.id;
+      $("chatMessages").innerHTML = "";
+      if (!(detail.turns || []).length) {
+        $("chatMessages").innerHTML = '<div class="empty-state"><p>已接入实时会话，等待来电者说话。</p></div>';
+      } else {
+        detail.turns.forEach((t) => appendBubble(t.speaker, t.text, t.ts));
+      }
+      renderAgentState({
+        call_id: detail.id,
+        intent: (detail.intent_sequence || []).slice(-1)[0] || "",
+        state: detail.state || {},
+        tool_calls: detail.tool_calls || [],
+        caller_context: detail.caller_context || {},
+        taken_over: state.activeTakenOver,
+      });
+      showToast(`已载入会话 ${detail.id}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
   // Call Desk
   function appendBubble(speaker, text, ts) {
     const box = $("chatMessages");
@@ -98,23 +243,55 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  function renderCallerContext(ctx) {
+    const box = $("callerContextBox");
+    if (!ctx || (!ctx.appointments?.length && !ctx.tickets?.length)) {
+      box.innerHTML = '<span class="muted">首次来电或暂无关联预约与未结工单</span>';
+      return;
+    }
+    const rows = [];
+    if (ctx.is_repeat_caller) {
+      rows.push('<div class="ctx-row"><strong>老客户识别</strong><span class="pill pill-ok">回头客</span></div>');
+    }
+    (ctx.appointments || []).slice(0, 2).forEach((a) => {
+      rows.push(`<div class="ctx-row"><span>${escapeHtml(a.service)} · <code>${escapeHtml(a.id)}</code></span><span class="hint-text">${escapeHtml(a.start_at.slice(5, 16))}</span></div>`);
+    });
+    (ctx.tickets || []).slice(0, 2).forEach((t) => {
+      rows.push(`<div class="ctx-row"><span>工单 <code>${escapeHtml(t.id)}</code></span><span class="pill pill-warn">${escapeHtml(t.status)}</span></div>`);
+    });
+    box.innerHTML = rows.join("");
+  }
+
+  function syncTakeoverUi(takenOver) {
+    state.activeTakenOver = Boolean(takenOver);
+    $("resumeAiBtn").classList.toggle("hidden", !state.activeTakenOver);
+  }
+
   function renderAgentState(res) {
     $("activeCallId").textContent = res.call_id || state.activeCallId || "尚未开始";
     const intentLabels = {
       book: "预约 (book)",
       reschedule: "改期 (reschedule)",
       cancel: "取消 (cancel)",
+      lookup_appointment: "预约查询 (lookup_appointment)",
       lookup_ticket: "工单查询 (lookup_ticket)",
       business_hours: "营业时间与服务 (business_hours)",
       escalate: "转人工 (escalate)",
+      manual_takeover: "人工接管 (manual_takeover)",
       fallback: "兜底引导 (fallback)",
     };
     $("intentBadge").textContent = intentLabels[res.intent] || res.intent || "暂无";
     const awaiting = res.state?.awaiting_slot;
     $("awaitingSlotBadge").textContent = awaiting ? `· 等待补充: ${awaiting}` : "";
 
+    const takenOver = Boolean(res.taken_over || res.state?.taken_over);
+    syncTakeoverUi(takenOver);
+
     const pill = $("callStatusPill");
-    if (res.should_end) {
+    if (takenOver) {
+      pill.textContent = "已人工接管";
+      pill.className = "pill pill-warn";
+    } else if (res.should_end) {
       pill.textContent = "已转人工/结束";
       pill.className = "pill pill-warn";
     } else if (res.state?.completed) {
@@ -124,6 +301,8 @@
       pill.textContent = "通话进行中";
       pill.className = "pill pill-ok";
     }
+
+    renderCallerContext(res.caller_context);
 
     const slots = res.state?.slots || {};
     const entries = Object.entries(slots).filter(([, v]) => v !== undefined && v !== null && v !== "");
@@ -171,7 +350,11 @@
         }),
       });
       state.activeCallId = res.call_id;
-      appendBubble("agent", res.reply, new Date().toISOString());
+      if (res.taken_over) {
+        appendBubble("system", "当前处于人工接管状态，AI 已暂停自动回复。", new Date().toISOString());
+      } else if (res.reply) {
+        appendBubble("agent", res.reply, new Date().toISOString());
+      }
       renderAgentState(res);
     } catch (err) {
       showToast(err.message);
@@ -196,14 +379,16 @@
 
   $("newCallBtn").addEventListener("click", () => {
     state.activeCallId = null;
+    syncTakeoverUi(false);
     $("activeCallId").textContent = "尚未开始";
     $("callStatusPill").textContent = "待机";
     $("callStatusPill").className = "pill pill-idle";
     $("intentBadge").textContent = "暂无";
     $("awaitingSlotBadge").textContent = "";
+    $("callerContextBox").innerHTML = '<span class="muted">通话开始后自动匹配历史预约与工单...</span>';
     $("slotsContainer").innerHTML = '<span class="muted">等待提取槽位...</span>';
     $("toolTraceList").innerHTML = '<span class="muted">暂无工具调用</span>';
-    $("chatMessages").innerHTML = '<div class="empty-state">已开启全新模拟会话，请输入或点击快捷话术。</div>';
+    $("chatMessages").innerHTML = '<div class="empty-state"><p>已开启全新模拟会话，请输入或点击左侧常用话术。</p></div>';
   });
 
   $("interveneForm").addEventListener("submit", async (e) => {
@@ -217,14 +402,29 @@
     try {
       const res = await api(`/api/calls/${state.activeCallId}/intervene`, {
         method: "POST",
-        body: JSON.stringify({ message: msg }),
+        body: JSON.stringify({ message: msg, hold_ai: true }),
       });
       appendBubble("agent", res.message, new Date().toISOString());
+      syncTakeoverUi(res.taken_over);
       $("callStatusPill").textContent = "已人工接管";
       $("callStatusPill").className = "pill pill-warn";
       $("intentBadge").textContent = "人工接管 (manual_takeover)";
       $("interveneInput").value = "";
-      showToast("人工接管消息已记录");
+      showToast(res.delivered_live ? "已实时推送至通话流并暂停 AI" : "人工接管消息已记录，AI 已暂停");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("resumeAiBtn").addEventListener("click", async () => {
+    if (!state.activeCallId) return;
+    try {
+      await api(`/api/calls/${state.activeCallId}/resume`, { method: "POST" });
+      syncTakeoverUi(false);
+      appendBubble("system", "已恢复 AI 自动托管。", new Date().toISOString());
+      $("callStatusPill").textContent = "通话进行中";
+      $("callStatusPill").className = "pill pill-ok";
+      showToast("已恢复 AI 自动托管");
     } catch (err) {
       showToast(err.message);
     }
@@ -323,9 +523,9 @@
           <div class="appt-actions">
             ${
               a.status !== "cancelled"
-                ? `<button class="btn btn-sm btn-outline" data-remind="${escapeHtml(a.id)}" data-phone="${escapeHtml(a.phone || "")}">提醒外呼</button>
-                   <button class="btn btn-sm btn-outline" data-done="${escapeHtml(a.id)}">完成</button>
-                   <button class="btn btn-sm btn-danger" data-cancel="${escapeHtml(a.id)}">取消</button>`
+                ? `<button type="button" class="btn btn-sm btn-outline" data-remind="${escapeHtml(a.id)}" data-phone="${escapeHtml(a.phone || "")}">提醒外呼</button>
+                   <button type="button" class="btn btn-sm btn-outline" data-done="${escapeHtml(a.id)}">完成</button>
+                   <button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(a.id)}">取消</button>`
                 : ""
             }
           </div>
@@ -352,7 +552,8 @@
         const phone = (btn.dataset.phone || "").trim();
         if (!phone) {
           $("outboundApptInput").value = apptId;
-          document.querySelector('.nav-btn[data-view="call-desk"]').click();
+          switchView("call-desk");
+          document.querySelector('.sub-tab[data-desk-tab="outbound"]').click();
           showToast(`请补充号码后发起 ${apptId} 提醒外呼`);
           return;
         }
@@ -465,10 +666,10 @@
           <td>${escapeHtml(c.started_at.replace("T", " ").replace("Z", ""))}</td>
           <td>${escapeHtml(c.caller_name)} <span class="hint-text">(${escapeHtml(c.phone_masked)})</span></td>
           <td>${escapeHtml(c.direction)} · ${escapeHtml(c.mode)}</td>
-          <td>${escapeHtml((c.intent_sequence || []).join(" → ") || "-")}</td>
+          <td>${escapeHtml((c.intent_sequence || []).join(" -> ") || "-")}</td>
           <td><span class="pill ${c.outcome === "escalated" ? "pill-warn" : "pill-ok"}">${escapeHtml(c.outcome)}</span></td>
           <td>${c.duration_ms} ms</td>
-          <td><button class="btn btn-sm btn-outline" data-call-detail="${escapeHtml(c.id)}">详情</button></td>
+          <td><button type="button" class="btn btn-sm btn-outline" data-call-detail="${escapeHtml(c.id)}">详情</button></td>
         </tr>
       `
       )
@@ -479,10 +680,16 @@
     });
   }
 
+  function closeDrawer() {
+    $("callDrawer").classList.add("hidden");
+    $("callDrawer").setAttribute("aria-hidden", "true");
+  }
+
   async function openCallDrawer(callId) {
     const detail = await api(`/api/calls/${encodeURIComponent(callId)}`);
     $("drawerTitle").textContent = `通话详情 · ${detail.id}`;
-    $("drawerMeta").textContent = `${detail.caller_name} (${detail.phone_masked}) · 结果: ${detail.outcome} · 模式: ${detail.mode}`;
+    const ctxTag = detail.caller_context?.is_repeat_caller ? " · 回头客" : "";
+    $("drawerMeta").textContent = `${detail.caller_name} (${detail.phone_masked}) · 结果: ${detail.outcome} · 模式: ${detail.mode}${ctxTag}`;
     const turnsHtml = (detail.turns || [])
       .map(
         (t) => `
@@ -509,10 +716,17 @@
       </div>
     `;
     $("callDrawer").classList.remove("hidden");
+    $("callDrawer").setAttribute("aria-hidden", "false");
+    $("closeDrawerBtn").focus();
   }
 
-  $("closeDrawerBtn").addEventListener("click", () => $("callDrawer").classList.add("hidden"));
-  $("drawerBackdrop").addEventListener("click", () => $("callDrawer").classList.add("hidden"));
+  $("closeDrawerBtn").addEventListener("click", closeDrawer);
+  $("drawerBackdrop").addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("callDrawer").classList.contains("hidden")) {
+      closeDrawer();
+    }
+  });
   $("logRefreshBtn").addEventListener("click", () => loadCalls(1));
   $("logClearFilterBtn").addEventListener("click", () => {
     $("logDateFilter").value = "";
@@ -641,9 +855,19 @@
 
   // Boot
   (async function init() {
+    const initialView = (window.location.hash || "").replace("#", "").trim() || "overview";
+    const target = $(`view-${initialView}`) ? initialView : "overview";
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === target);
+    });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === `view-${target}`);
+    });
     $("calDateInput").value = state.selectedDate;
     $("bookStartAtInput").value = `${state.selectedDate}T15:00`;
     await loadHealth();
     await loadSettings();
+    switchView(target);
+    await refreshActiveSessions();
   })();
 })();

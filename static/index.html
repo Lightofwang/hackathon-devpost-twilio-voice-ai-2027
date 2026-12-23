@@ -9,98 +9,288 @@
 <body>
   <div class="app-shell">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark">CD</div>
-        <div>
-          <h1 class="brand-title">CallDesk 语音调度台</h1>
-          <p class="brand-sub" id="businessNameLabel">Twilio ConversationRelay · 预约与工单智能体</p>
-        </div>
-      </div>
+      <button type="button" class="brand brand-btn" data-nav-target="overview" aria-label="返回概览首页">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <span class="brand-title">CallDesk 语音调度台</span>
+          <span class="brand-sub" id="businessNameLabel">Twilio ConversationRelay · 预约与工单智能体</span>
+        </span>
+      </button>
 
       <nav class="nav-tabs" aria-label="主导航">
-        <button class="nav-btn active" data-view="call-desk">通话台</button>
-        <button class="nav-btn" data-view="calendar">预约日历</button>
-        <button class="nav-btn" data-view="logs">通话记录</button>
-        <button class="nav-btn" data-view="settings">设置</button>
+        <button type="button" class="nav-btn active" data-view="overview">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+          <span>概览</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="call-desk">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          <span>通话台</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="calendar">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span>预约日历</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="logs">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          <span>通话记录</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="settings">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
       </nav>
 
       <div class="status-badges">
         <span id="modeBadge" class="badge badge-local">本地模拟（零密钥）</span>
-        <span id="brainBadge" class="badge badge-neutral">规则引擎</span>
+        <span id="brainBadge" class="badge badge-neutral">规则 + 状态机</span>
       </div>
     </header>
 
-    <div id="toast" class="toast hidden" role="status"></div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-    <!-- View 1: 通话台 -->
-    <main id="view-call-desk" class="view active">
+    <!-- View 1: 概览 (Landing / Story) -->
+    <main id="view-overview" class="view active">
+      <div class="overview-shell">
+        <section class="hero-split">
+          <div class="hero-copy">
+            <span class="eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span>
+              Twilio Voice AI · 门店预约与工单调度
+            </span>
+            <h1 class="hero-title">每一通预约来电，<br class="hero-br" />AI 接听校验，店主随时接管</h1>
+            <p class="hero-desc">
+              专为诊所、理发、维修等小商家设计的零密钥语音智能体工作台。实时解析中英文预约、改期、取消与工单查询，自动拦截时段冲突并脱敏存储号码；必要时一键暂停 AI、真人实时插话。
+            </p>
+            <div class="hero-actions">
+              <button type="button" class="btn btn-primary btn-lg" data-nav-target="call-desk">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                <span>进入通话台</span>
+              </button>
+              <button type="button" class="btn btn-outline btn-lg" data-nav-target="logs">
+                <span>查看通话记录</span>
+              </button>
+              <button type="button" class="text-link" data-nav-target="calendar">
+                <span>浏览预约日历</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+              </button>
+            </div>
+
+            <div class="live-snapshot" id="overviewSnapshot">
+              <div class="snap-item">
+                <span class="snap-label">当前预约</span>
+                <strong class="snap-val" id="ovApptCount">--</strong>
+              </div>
+              <div class="snap-item">
+                <span class="snap-label">历史通话</span>
+                <strong class="snap-val" id="ovCallCount">--</strong>
+              </div>
+              <div class="snap-item">
+                <span class="snap-label">待跟进工单</span>
+                <strong class="snap-val" id="ovTicketCount">--</strong>
+              </div>
+              <div class="snap-item">
+                <span class="snap-label">在线语音</span>
+                <strong class="snap-val" id="ovActiveCount">0</strong>
+              </div>
+            </div>
+          </div>
+
+          <aside class="preview-card" aria-label="对话与工具调用流程示例">
+            <div class="preview-head">
+              <div>
+                <span class="preview-title">来电闭环示意</span>
+                <span class="preview-sub">示例演示数据 · 非实时 PSTN 通话</span>
+              </div>
+              <span class="pill pill-ok">已脱敏 ***8000</span>
+            </div>
+
+            <div class="preview-flow">
+              <div class="preview-turn caller">
+                <span class="preview-role">来电者</span>
+                <p>我想预约明天下午三点剪头发，不对，改到后天下午四点。</p>
+              </div>
+
+              <div class="preview-trace">
+                <div class="trace-row">
+                  <span class="trace-dot ok" aria-hidden="true"></span>
+                  <code>check_availability</code>
+                  <span class="trace-meta">后天 16:00 空闲</span>
+                </div>
+                <div class="trace-row">
+                  <span class="trace-dot ok" aria-hidden="true"></span>
+                  <code>book_appointment</code>
+                  <span class="trace-meta">幂等键 · 冲突检测通过</span>
+                </div>
+              </div>
+
+              <div class="preview-turn agent">
+                <span class="preview-role">CallDesk 智能体</span>
+                <p>已为林辰预约后天 16:00 的剪发造型（30 分钟），并同步至预约日历。</p>
+              </div>
+            </div>
+
+            <div class="preview-foot">
+              <span class="preview-foot-tag">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>支持随时人工接管 / 一键恢复 AI</span>
+              </span>
+              <span class="mono-dim">FSM · 0.711 ms</span>
+            </div>
+          </aside>
+        </section>
+
+        <section class="workflow-band" aria-label="核心工作流">
+          <div class="workflow-step">
+            <div class="step-head">
+              <span class="step-num">01</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            </div>
+            <h3>实时语音接入</h3>
+            <p>提供 <code>POST /twilio/voice</code> TwiML 与 <code>WS /ws/relay</code> 双向流，支持 barge-in 打断、DTMF 与可选签名校验。</p>
+          </div>
+
+          <div class="workflow-step">
+            <div class="step-head">
+              <span class="step-num">02</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            </div>
+            <h3>状态机与业务工具</h3>
+            <p>默认零密钥规则大脑驱动 6 类 SQLite 工具：时段冲突拦截、号码归一化、多预约消歧、临近空档推荐与幂等去重。</p>
+          </div>
+
+          <div class="workflow-step">
+            <div class="step-head">
+              <span class="step-num">03</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            </div>
+            <h3>人工接管与恢复</h3>
+            <p>SSE 实时推送会话与回头客画像；店主插话后自动暂停 AI 静默记录来电内容，处理完毕一键恢复自动托管。</p>
+          </div>
+        </section>
+
+        <section class="evidence-strip" aria-label="受控实验实测结果">
+          <div class="evidence-head">
+            <div>
+              <h2>受控实验实测对比</h2>
+              <p>基于 <code>experiment.py</code> 50 个隔离 SQLite 场景（零付费密钥本地模式），对比无状态与单轮校验基线。</p>
+            </div>
+            <span class="badge badge-neutral">50 场景 · 可复现</span>
+          </div>
+
+          <div class="ledger-grid">
+            <div class="ledger-cell">
+              <span class="ledger-label">端到端任务完成率</span>
+              <strong class="ledger-value accent">88.0%</strong>
+              <span class="ledger-sub">44/50 · 单轮校验 50.0% · 无状态 38.0%</span>
+            </div>
+            <div class="ledger-cell">
+              <span class="ledger-label">上下文与接管准确率</span>
+              <strong class="ledger-value">100.0%</strong>
+              <span class="ledger-sub">12/12 · 查约/改口/静默托管（基线 8.3%）</span>
+            </div>
+            <div class="ledger-cell">
+              <span class="ledger-label">冲突与 PII 泄露</span>
+              <strong class="ledger-value emerald">0 / 0</strong>
+              <span class="ledger-sub">无状态基线 9 次违规、3 次泄露</span>
+            </div>
+            <div class="ledger-cell">
+              <span class="ledger-label">外部费用 / P99 延迟</span>
+              <strong class="ledger-value">$0.00</strong>
+              <span class="ledger-sub">均值 0.711 ms · P95 1.221 · P99 1.729 ms</span>
+            </div>
+          </div>
+
+          <p class="evidence-footnote">
+            诚实边界披露：规则引擎在 6 个超分布语境用例（<code>S33–S36</code>、<code>S49–S50</code>：模糊时间、多人同约、遗忘身份、天气条件改期、双重否定排除、双项目连做）上未通过；配置 <code>LLM_PROVIDER</code> / <code>LLM_API_KEY</code> 可切换大模型语义解析并保留自动回落。
+          </p>
+        </section>
+      </div>
+    </main>
+
+    <!-- View 2: 通话台 (Workspace) -->
+    <main id="view-call-desk" class="view">
+      <div class="live-rail card" aria-label="实时在线会话">
+        <div class="live-rail-left">
+          <span id="sseStatusDot" class="sse-dot" aria-hidden="true"></span>
+          <span class="live-rail-title">实时会话队列</span>
+          <span id="liveSessionsCount" class="pill pill-idle">0 路在线</span>
+        </div>
+        <div id="liveSessionsList" class="live-sessions-list">
+          <span class="hint-text">当前无实时 WebSocket 来电，可在下方发起本地模拟通话或外呼。</span>
+        </div>
+      </div>
+
       <div class="desk-grid">
-        <!-- Left Panel: Caller & Quick Utterances + Outbound -->
+        <!-- Left Panel: Segmented Simulator vs Outbound -->
         <section class="card panel-left">
           <div class="card-header">
-            <h2>模拟来电控制</h2>
-            <button id="newCallBtn" class="btn btn-sm btn-outline">新通话</button>
+            <h2>呼叫控制</h2>
+            <button type="button" id="newCallBtn" class="btn btn-sm btn-outline">新通话</button>
           </div>
 
-          <div class="form-grid-2">
-            <label class="field">
-              <span>来电者姓名</span>
-              <input id="callerNameInput" type="text" value="王小明" placeholder="例如：王小明" />
-            </label>
-            <label class="field">
-              <span>来电号码（脱敏存储）</span>
-              <input id="callerPhoneInput" type="text" value="13800138000" placeholder="可选" />
-            </label>
+          <div class="sub-tabs" role="tablist" aria-label="呼叫模式">
+            <button type="button" class="sub-tab active" data-desk-tab="sim" role="tab" aria-selected="true">模拟来电</button>
+            <button type="button" class="sub-tab" data-desk-tab="outbound" role="tab" aria-selected="false">外呼触发</button>
           </div>
 
-          <div class="quick-prompts">
-            <span class="section-label">快捷话术（点击即发）</span>
-            <div class="chip-group">
-              <button class="chip" data-utterance="我想预约明天">我想预约明天</button>
-              <button class="chip" data-utterance="我想预约明天下午三点剪头发">预约明天15:00剪发</button>
-              <button class="chip" data-utterance="我想预约明天上午十点半剪头发">冲突测试(明日10:30)</button>
-              <button class="chip" data-utterance="改到后天下午四点">改到后天16:00</button>
-              <button class="chip" data-utterance="取消我的预约">取消我的预约</button>
-              <button class="chip" data-utterance="先帮我取消APT-DEMO01再顺便约明天下午五点洗头">复合指令(取消+新约)</button>
-              <button class="chip" data-utterance="查一下我的工单 TK-1001">查工单 TK-1001</button>
-              <button class="chip" data-utterance="你们几点开门？有哪些服务？">营业时间与服务</button>
-              <button class="chip chip-warn" data-utterance="我要转人工客服">转人工</button>
+          <div id="deskTabSim" class="sub-tab-panel active">
+            <div class="form-grid-2">
+              <label class="field">
+                <span>来电者姓名</span>
+                <input id="callerNameInput" type="text" value="王小明" placeholder="例如：王小明" />
+              </label>
+              <label class="field">
+                <span>来电号码（脱敏）</span>
+                <input id="callerPhoneInput" type="text" value="13800138000" placeholder="可选" />
+              </label>
             </div>
+
+            <div class="quick-prompts">
+              <span class="section-label">常用演示话术</span>
+              <div class="chip-group">
+                <button type="button" class="chip" data-utterance="我想预约明天下午三点剪头发">预约明日 15:00 剪发</button>
+                <button type="button" class="chip" data-utterance="我想预约明天上午十点半剪头发">冲突推荐(10:30)</button>
+                <button type="button" class="chip" data-utterance="帮我查一下我的预约">查我的预约</button>
+                <button type="button" class="chip" data-utterance="先帮我取消APT-DEMO01再顺便约明天下午五点洗头">复合指令(取消+新约)</button>
+                <button type="button" class="chip" data-utterance="查一下我的工单 TK-1001">查工单 TK-1001</button>
+                <button type="button" class="chip chip-warn" data-utterance="我要转人工客服">转人工</button>
+              </div>
+            </div>
+
+            <form id="utteranceForm" class="utterance-form">
+              <label class="field">
+                <span>模拟来电者说话内容</span>
+                <textarea id="utteranceInput" rows="3" placeholder="输入语音转写文本，例如：我想预约明天下午三点剪头发"></textarea>
+              </label>
+              <div class="row-actions">
+                <button type="submit" class="btn btn-primary grow-btn" id="sendUtteranceBtn">发送语音轮次</button>
+                <button type="button" class="btn btn-outline hidden" id="voiceInputBtn">语音</button>
+              </div>
+            </form>
           </div>
 
-          <form id="utteranceForm" class="utterance-form">
-            <label class="field">
-              <span>模拟来电者说话内容</span>
-              <textarea id="utteranceInput" rows="3" placeholder="输入来电者语音转写文本，例如：我想预约明天下午三点剪头发"></textarea>
-            </label>
-            <div class="row-actions">
-              <button type="submit" class="btn btn-primary" id="sendUtteranceBtn">发送语音轮次</button>
-              <button type="button" class="btn btn-outline hidden" id="voiceInputBtn">麦克风录入</button>
-            </div>
-          </form>
-
-          <hr class="divider" />
-
-          <div class="outbound-box">
+          <div id="deskTabOutbound" class="sub-tab-panel">
             <div class="card-header compact">
-              <h3>外呼触发器</h3>
+              <h3>外呼提醒触发器</h3>
               <span class="hint-text" id="outboundModeHint">本地模拟通道</span>
             </div>
             <form id="outboundForm" class="stack-sm">
-              <div class="form-grid-2">
-                <label class="field">
-                  <span>目标号码</span>
-                  <input id="outboundToInput" type="text" value="+14155550199" placeholder="+1..." required />
-                </label>
-                <label class="field">
-                  <span>外呼目的</span>
-                  <select id="outboundPurposeInput">
-                    <option value="appointment_reminder">预约提醒</option>
-                    <option value="reschedule_notice">改期确认</option>
-                    <option value="ticket_followup">工单回访</option>
-                  </select>
-                </label>
-              </div>
+              <label class="field">
+                <span>目标号码</span>
+                <input id="outboundToInput" type="text" value="+14155550199" placeholder="+1..." required />
+              </label>
+              <label class="field">
+                <span>外呼目的</span>
+                <select id="outboundPurposeInput">
+                  <option value="appointment_reminder">预约提醒</option>
+                  <option value="reschedule_notice">改期确认</option>
+                  <option value="ticket_followup">工单回访</option>
+                </select>
+              </label>
               <label class="field">
                 <span>关联预约号（可选）</span>
                 <input id="outboundApptInput" type="text" placeholder="例如：APT-DEMO01" />
@@ -111,37 +301,46 @@
           </div>
         </section>
 
-        <!-- Middle Panel: Transcript -->
+        <!-- Middle Panel: Transcript & Takeover -->
         <section class="card panel-center">
           <div class="card-header">
-            <div>
+            <div class="min-w-0">
               <h2>实时通话转写</h2>
-              <span class="meta-line">当前会话：<code id="activeCallId">尚未开始</code></span>
+              <span class="meta-line">会话编号：<code id="activeCallId">尚未开始</code></span>
             </div>
             <span id="callStatusPill" class="pill pill-idle">待机</span>
           </div>
 
           <div id="chatMessages" class="chat-messages">
             <div class="empty-state">
-              点击左侧快捷话术或输入一句话，即可开始一通零密钥本地模拟通话。
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <p>点击左侧常用话术或输入一句话，即可开始一通零密钥本地模拟通话。</p>
             </div>
           </div>
 
           <form id="interveneForm" class="intervene-bar">
             <input id="interveneInput" type="text" placeholder="店主人工接管：直接发送一句话给来电者..." />
             <button type="submit" class="btn btn-outline">人工插话</button>
+            <button type="button" id="resumeAiBtn" class="btn btn-primary hidden">恢复 AI</button>
           </form>
         </section>
 
-        <!-- Right Panel: Agent State & Tool Trace -->
+        <!-- Right Panel: Caller Context, State & Tool Trace -->
         <section class="card panel-right">
           <div class="card-header">
-            <h2>智能体大脑与工具轨迹</h2>
+            <h2>智能体状态与轨迹</h2>
           </div>
 
           <div class="state-block">
             <span class="section-label">当前识别意图 <span id="awaitingSlotBadge" class="hint-text"></span></span>
             <div id="intentBadge" class="intent-display">暂无</div>
+          </div>
+
+          <div class="state-block">
+            <span class="section-label">来电客户画像</span>
+            <div id="callerContextBox" class="context-box">
+              <span class="muted">通话开始后自动匹配历史预约与工单...</span>
+            </div>
           </div>
 
           <div class="state-block">
@@ -152,7 +351,7 @@
           </div>
 
           <div class="state-block grow">
-            <span class="section-label">工具调用轨迹 (Tool Calls)</span>
+            <span class="section-label">工具调用轨迹</span>
             <div id="toolTraceList" class="tool-trace-list">
               <span class="muted">暂无工具调用</span>
             </div>
@@ -161,7 +360,7 @@
       </div>
     </main>
 
-    <!-- View 2: 预约日历 -->
+    <!-- View 3: 预约日历 -->
     <main id="view-calendar" class="view">
       <div class="calendar-toolbar card">
         <div class="toolbar-group">
@@ -169,13 +368,13 @@
             <span>日期</span>
             <input id="calDateInput" type="date" />
           </label>
-          <button id="calTodayBtn" class="btn btn-sm btn-outline">今天</button>
-          <button id="calTomorrowBtn" class="btn btn-sm btn-outline">明天</button>
+          <button type="button" id="calTodayBtn" class="btn btn-sm btn-outline">今天</button>
+          <button type="button" id="calTomorrowBtn" class="btn btn-sm btn-outline">明天</button>
           <label class="inline-field">
             <span>服务</span>
             <select id="calServiceSelect"></select>
           </label>
-          <button id="calRefreshBtn" class="btn btn-sm btn-primary">刷新空档</button>
+          <button type="button" id="calRefreshBtn" class="btn btn-sm btn-primary">刷新空档</button>
         </div>
         <div class="toolbar-group">
           <label class="inline-checkbox">
@@ -189,7 +388,7 @@
         <section class="card">
           <div class="card-header">
             <h2>当日空档时段</h2>
-            <span class="hint-text">点击绿色空档可快速填入右侧预约表</span>
+            <span class="hint-text">点击绿色空档填入右侧表单</span>
           </div>
           <div id="slotsBoard" class="slots-board"></div>
         </section>
@@ -237,11 +436,14 @@
       </div>
     </main>
 
-    <!-- View 3: 通话记录 -->
+    <!-- View 4: 通话记录 (Results / Evidence) -->
     <main id="view-logs" class="view">
       <section class="card">
         <div class="card-header wrap">
-          <h2>通话记录与工单查询</h2>
+          <div>
+            <h2>通话记录与工单回溯</h2>
+            <span class="hint-text">电话号码全程脱敏存储与展示，点击详情查看逐轮转写与回头客画像</span>
+          </div>
           <div class="toolbar-group">
             <label class="inline-field">
               <span>日期</span>
@@ -254,6 +456,7 @@
                 <option value="booked">已预约 (booked)</option>
                 <option value="rescheduled">已改期 (rescheduled)</option>
                 <option value="cancelled">已取消 (cancelled)</option>
+                <option value="appointment_lookup">预约查询 (appointment_lookup)</option>
                 <option value="ticket_lookup">工单查询 (ticket_lookup)</option>
                 <option value="escalated">转人工 (escalated)</option>
                 <option value="outbound_simulated">模拟外呼 (outbound_simulated)</option>
@@ -261,8 +464,8 @@
                 <option value="fallback">兜底 (fallback)</option>
               </select>
             </label>
-            <button id="logRefreshBtn" class="btn btn-sm btn-primary">筛选</button>
-            <button id="logClearFilterBtn" class="btn btn-sm btn-outline">重置</button>
+            <button type="button" id="logRefreshBtn" class="btn btn-sm btn-primary">筛选</button>
+            <button type="button" id="logClearFilterBtn" class="btn btn-sm btn-outline">重置</button>
           </div>
         </div>
 
@@ -272,15 +475,15 @@
             <strong id="kpiTotalCalls" class="kpi-val">0</strong>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">本页已预约</span>
+            <span class="kpi-label">本页已预约 / 改期</span>
             <strong id="kpiBookedCalls" class="kpi-val kpi-green">0</strong>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">本页转人工</span>
+            <span class="kpi-label">本页转人工 / 接管</span>
             <strong id="kpiEscalatedCalls" class="kpi-val kpi-amber">0</strong>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">平均响应耗时</span>
+            <span class="kpi-label">平均处理耗时</span>
             <strong id="kpiAvgLatency" class="kpi-val">0 ms</strong>
           </div>
         </div>
@@ -306,26 +509,29 @@
         <div id="callsPagination" class="pagination-bar">
           <span id="callsPageInfo" class="hint-text">第 1 页 · 共 0 条</span>
           <div class="toolbar-group">
-            <button id="callsPrevBtn" class="btn btn-sm btn-outline" disabled>上一页</button>
-            <button id="callsNextBtn" class="btn btn-sm btn-outline" disabled>下一页</button>
+            <button type="button" id="callsPrevBtn" class="btn btn-sm btn-outline" disabled>上一页</button>
+            <button type="button" id="callsNextBtn" class="btn btn-sm btn-outline" disabled>下一页</button>
           </div>
         </div>
 
         <hr class="divider" />
         <div class="card-header compact">
           <h3>工单状态列表</h3>
-          <button id="ticketsRefreshBtn" class="btn btn-sm btn-outline">刷新工单</button>
+          <button type="button" id="ticketsRefreshBtn" class="btn btn-sm btn-outline">刷新工单</button>
         </div>
         <div id="ticketsGrid" class="tickets-grid"></div>
       </section>
     </main>
 
-    <!-- View 4: 设置 -->
+    <!-- View 5: 设置 -->
     <main id="view-settings" class="view">
       <section class="card settings-card">
-        <div class="card-header">
-          <h2>营业规则与话术模板设置</h2>
-          <button id="saveSettingsBtn" class="btn btn-primary">保存设置（即时生效）</button>
+        <div class="card-header wrap">
+          <div>
+            <h2>营业规则与话术模板</h2>
+            <span class="hint-text">修改后立即写入 SQLite 并对新来电实时生效</span>
+          </div>
+          <button type="button" id="saveSettingsBtn" class="btn btn-primary">保存设置</button>
         </div>
 
         <form id="settingsForm" class="settings-grid">
@@ -370,7 +576,14 @@
 
             <div class="card-header compact">
               <h3>服务项目配置</h3>
-              <button type="button" id="addServiceBtn" class="btn btn-sm btn-outline">+ 添加服务</button>
+              <button type="button" id="addServiceBtn" class="btn btn-sm btn-outline">添加服务</button>
+            </div>
+            <div class="service-row service-head" aria-hidden="true">
+              <span>服务名</span>
+              <span>别名（逗号分隔）</span>
+              <span>分钟</span>
+              <span>价格(元)</span>
+              <span></span>
             </div>
             <div id="servicesEditor" class="services-editor"></div>
           </div>
@@ -407,7 +620,7 @@
     </main>
 
     <!-- Call Detail Drawer -->
-    <aside id="callDrawer" class="drawer hidden" aria-hidden="true">
+    <aside id="callDrawer" class="drawer hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
       <div class="drawer-backdrop" id="drawerBackdrop"></div>
       <div class="drawer-panel">
         <div class="drawer-header">
@@ -415,7 +628,7 @@
             <h3 id="drawerTitle">通话详情</h3>
             <p id="drawerMeta" class="hint-text"></p>
           </div>
-          <button id="closeDrawerBtn" class="btn btn-sm btn-outline">关闭</button>
+          <button type="button" id="closeDrawerBtn" class="btn btn-sm btn-outline">关闭</button>
         </div>
         <div id="drawerBody" class="drawer-body"></div>
       </div>
