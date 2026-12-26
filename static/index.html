@@ -63,7 +63,7 @@
             </span>
             <h1 class="hero-title">每一通预约来电，<br class="hero-br" />AI 接听校验，店主随时接管</h1>
             <p class="hero-desc">
-              专为诊所、理发、维修等小商家设计的零密钥语音智能体工作台。实时解析中英文预约、改期、取消与工单查询，自动拦截时段冲突并脱敏存储号码；必要时一键暂停 AI、真人实时插话。
+              面向诊所、理发与维修门店的零密钥语音智能体工作台。实时解析中英文预约、连做组合、改期取消与工单查询；冲突时自动登记候补并在空档释放后回补，必要时一键暂停 AI 真人接管。
             </p>
             <div class="hero-actions">
               <button type="button" class="btn btn-primary btn-lg" data-nav-target="call-desk">
@@ -85,12 +85,12 @@
                 <strong class="snap-val" id="ovApptCount">--</strong>
               </div>
               <div class="snap-item">
-                <span class="snap-label">历史通话</span>
-                <strong class="snap-val" id="ovCallCount">--</strong>
+                <span class="snap-label">候补排队</span>
+                <strong class="snap-val" id="ovWaitlistCount">--</strong>
               </div>
               <div class="snap-item">
-                <span class="snap-label">待跟进工单</span>
-                <strong class="snap-val" id="ovTicketCount">--</strong>
+                <span class="snap-label">历史通话</span>
+                <strong class="snap-val" id="ovCallCount">--</strong>
               </div>
               <div class="snap-item">
                 <span class="snap-label">在线语音</span>
@@ -129,7 +129,7 @@
 
               <div class="preview-turn agent">
                 <span class="preview-role">CallDesk 智能体</span>
-                <p>已为林辰预约后天 16:00 的剪发造型（30 分钟），并同步至预约日历。</p>
+                <p>已为林辰预约后天 16:00 剪发造型（30 分钟），并同步至日历。</p>
               </div>
             </div>
 
@@ -138,7 +138,7 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
                 <span>支持随时人工接管 / 一键恢复 AI</span>
               </span>
-              <span class="mono-dim">FSM · 0.711 ms</span>
+              <span class="mono-dim">FSM · 0.802 ms</span>
             </div>
           </aside>
         </section>
@@ -159,7 +159,7 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
             </div>
             <h3>状态机与业务工具</h3>
-            <p>默认零密钥规则大脑驱动 6 类 SQLite 工具：时段冲突拦截、号码归一化、多预约消歧、临近空档推荐与幂等去重。</p>
+            <p>默认零密钥规则大脑驱动 7 类 SQLite 工具：冲突拦截、连做时长累加、候补回补队列、多预约消歧与幂等去重。</p>
           </div>
 
           <div class="workflow-step">
@@ -176,36 +176,36 @@
           <div class="evidence-head">
             <div>
               <h2>受控实验实测对比</h2>
-              <p>基于 <code>experiment.py</code> 50 个隔离 SQLite 场景（零付费密钥本地模式），对比无状态与单轮校验基线。</p>
+              <p>基于 <code>experiment.py</code> 62 个隔离 SQLite 场景（零付费密钥本地模式），对比无状态与单轮校验基线。</p>
             </div>
-            <span class="badge badge-neutral">50 场景 · 可复现</span>
+            <span class="badge badge-neutral">62 场景 · 可复现</span>
           </div>
 
           <div class="ledger-grid">
             <div class="ledger-cell">
               <span class="ledger-label">端到端任务完成率</span>
-              <strong class="ledger-value accent">88.0%</strong>
-              <span class="ledger-sub">44/50 · 单轮校验 50.0% · 无状态 38.0%</span>
+              <strong class="ledger-value accent">91.9%</strong>
+              <span class="ledger-sub">57/62 · 单轮校验 43.5% · 无状态 32.3%</span>
             </div>
             <div class="ledger-cell">
-              <span class="ledger-label">上下文与接管准确率</span>
+              <span class="ledger-label">候补与连做准确率</span>
               <strong class="ledger-value">100.0%</strong>
-              <span class="ledger-sub">12/12 · 查约/改口/静默托管（基线 8.3%）</span>
+              <span class="ledger-sub">13/13 · 释放/转正/75分钟（基线 15.4%）</span>
             </div>
             <div class="ledger-cell">
               <span class="ledger-label">冲突与 PII 泄露</span>
               <strong class="ledger-value emerald">0 / 0</strong>
-              <span class="ledger-sub">无状态基线 9 次违规、3 次泄露</span>
+              <span class="ledger-sub">无状态基线 11 次违规、3 次泄露</span>
             </div>
             <div class="ledger-cell">
               <span class="ledger-label">外部费用 / P99 延迟</span>
               <strong class="ledger-value">$0.00</strong>
-              <span class="ledger-sub">均值 0.711 ms · P95 1.221 · P99 1.729 ms</span>
+              <span class="ledger-sub">均值 0.802 ms · P95 1.273 · P99 1.936 ms</span>
             </div>
           </div>
 
           <p class="evidence-footnote">
-            诚实边界披露：规则引擎在 6 个超分布语境用例（<code>S33–S36</code>、<code>S49–S50</code>：模糊时间、多人同约、遗忘身份、天气条件改期、双重否定排除、双项目连做）上未通过；配置 <code>LLM_PROVIDER</code> / <code>LLM_API_KEY</code> 可切换大模型语义解析并保留自动回落。
+            诚实边界：规则引擎在 5 个超分布用例（<code>S33–S36</code>、<code>S49</code>：模糊时间、多人同约、遗忘身份、天气改期、双重否定）未通过；配置 <code>LLM_PROVIDER</code> / <code>LLM_API_KEY</code> 可启用大模型并自动回落。
           </p>
         </section>
       </div>
@@ -254,6 +254,8 @@
               <div class="chip-group">
                 <button type="button" class="chip" data-utterance="我想预约明天下午三点剪头发">预约明日 15:00 剪发</button>
                 <button type="button" class="chip" data-utterance="我想预约明天上午十点半剪头发">冲突推荐(10:30)</button>
+                <button type="button" class="chip" data-utterance="那帮我登记候补吧">登记候补(冲突后)</button>
+                <button type="button" class="chip" data-utterance="我想把剪发和深度洗护连着一起做，后天下午两点">连做(剪发+洗护)</button>
                 <button type="button" class="chip" data-utterance="帮我查一下我的预约">查我的预约</button>
                 <button type="button" class="chip" data-utterance="先帮我取消APT-DEMO01再顺便约明天下午五点洗头">复合指令(取消+新约)</button>
                 <button type="button" class="chip" data-utterance="查一下我的工单 TK-1001">查工单 TK-1001</button>
@@ -434,6 +436,54 @@
           <div id="appointmentsList" class="appt-list"></div>
         </section>
       </div>
+
+      <section class="card waitlist-section" id="waitlistSection" aria-label="候补队列与空档回补">
+        <div class="card-header wrap">
+          <div>
+            <h2>候补队列与空档回补</h2>
+            <span class="hint-text">取消或改期释放时段时自动匹配并标为「待通知」，支持一键外呼提醒或转正为正式预约（全程脱敏展示号码）</span>
+          </div>
+          <div class="toolbar-group">
+            <label class="inline-field">
+              <span>状态</span>
+              <select id="wlStatusFilter">
+                <option value="">全部</option>
+                <option value="waiting">等待中 (waiting)</option>
+                <option value="notified">待通知 (notified)</option>
+                <option value="booked">已转正 (booked)</option>
+                <option value="cancelled">已取消 (cancelled)</option>
+              </select>
+            </label>
+            <button type="button" id="wlRefreshBtn" class="btn btn-sm btn-outline">刷新候补</button>
+          </div>
+        </div>
+
+        <form id="waitlistForm" class="waitlist-form-row">
+          <label class="field">
+            <span>客户姓名</span>
+            <input id="wlNameInput" type="text" required placeholder="例如：顾清欢" />
+          </label>
+          <label class="field">
+            <span>联系电话（脱敏）</span>
+            <input id="wlPhoneInput" type="text" placeholder="138..." />
+          </label>
+          <label class="field">
+            <span>服务项目</span>
+            <select id="wlServiceSelect"></select>
+          </label>
+          <label class="field">
+            <span>期望日期</span>
+            <input id="wlDateInput" type="date" required />
+          </label>
+          <label class="field">
+            <span>期望时间（可选）</span>
+            <input id="wlTimeInput" type="time" />
+          </label>
+          <button type="submit" class="btn btn-secondary wl-submit-btn">加入候补</button>
+        </form>
+
+        <div id="waitlistList" class="waitlist-list"></div>
+      </section>
     </main>
 
     <!-- View 4: 通话记录 (Results / Evidence) -->
@@ -456,6 +506,7 @@
                 <option value="booked">已预约 (booked)</option>
                 <option value="rescheduled">已改期 (rescheduled)</option>
                 <option value="cancelled">已取消 (cancelled)</option>
+                <option value="waitlist_joined">候补登记 (waitlist_joined)</option>
                 <option value="appointment_lookup">预约查询 (appointment_lookup)</option>
                 <option value="ticket_lookup">工单查询 (ticket_lookup)</option>
                 <option value="escalated">转人工 (escalated)</option>
@@ -605,6 +656,10 @@
             <label class="field">
               <span>取消确认 (cancel_confirmed)</span>
               <textarea id="tplCancel" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>候补登记确认 (waitlist_confirmed)</span>
+              <textarea id="tplWaitlist" rows="2"></textarea>
             </label>
             <label class="field">
               <span>转人工话术 (escalate)</span>

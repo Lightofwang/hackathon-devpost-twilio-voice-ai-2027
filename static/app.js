@@ -118,17 +118,17 @@
   // Overview Live DB Snapshot
   async function loadOverviewCounts() {
     try {
-      const [appts, calls, tickets, active] = await Promise.all([
+      const [appts, waitlist, calls, active] = await Promise.all([
         api("/api/appointments"),
+        api("/api/waitlist"),
         api("/api/calls?page=1&page_size=1"),
-        api("/api/tickets"),
         api("/api/calls/active"),
       ]);
       const activeAppts = (appts.items || []).filter((a) => a.status !== "cancelled").length;
-      const openTickets = (tickets.items || []).filter((t) => t.status !== "resolved").length;
+      const openWl = (waitlist.items || []).filter((w) => w.status === "waiting" || w.status === "notified").length;
       $("ovApptCount").textContent = String(activeAppts);
+      $("ovWaitlistCount").textContent = String(openWl);
       $("ovCallCount").textContent = String(calls.total ?? 0);
-      $("ovTicketCount").textContent = String(openTickets);
       $("ovActiveCount").textContent = String(active.total ?? 0);
     } catch {
       // Keep placeholder dashes if offline during load
@@ -188,6 +188,12 @@
             renderLiveSessions();
           } else if (data.type === "call_started" || data.type === "call_ended" || data.type === "intervene" || data.type === "resumed") {
             refreshActiveSessions();
+          } else if (data.type === "waitlist_notified") {
+            const cnt = (data.matches || []).length;
+            if (cnt > 0) showToast(`已释放空档，系统已将 ${cnt} 条同档候补标为待通知`);
+            if ($("view-calendar").classList.contains("active")) loadWaitlist();
+          } else if (data.type === "waitlist_joined" || data.type === "waitlist_promoted") {
+            if ($("view-calendar").classList.contains("active")) loadWaitlist();
           } else if (data.type === "turn" && data.call_id === state.activeCallId && data.taken_over) {
             renderCallerContext(data.caller_context);
           }
@@ -273,6 +279,7 @@
       book: "预约 (book)",
       reschedule: "改期 (reschedule)",
       cancel: "取消 (cancel)",
+      waitlist: "候补登记 (waitlist)",
       lookup_appointment: "预约查询 (lookup_appointment)",
       lookup_ticket: "工单查询 (lookup_ticket)",
       business_hours: "营业时间与服务 (business_hours)",
@@ -477,7 +484,12 @@
     state.selectedDate = dateVal;
     const serviceVal = $("calServiceSelect").value;
 
-    const avail = await api(`/api/availability?date=${encodeURIComponent(dateVal)}&service=${encodeURIComponent(serviceVal)}`);
+    const showAll = $("calShowAllDates").checked;
+    const [avail, appts] = await Promise.all([
+      api(`/api/availability?date=${encodeURIComponent(dateVal)}&service=${encodeURIComponent(serviceVal)}`),
+      api(showAll ? "/api/appointments" : `/api/appointments?date=${encodeURIComponent(dateVal)}`),
+      loadWaitlist(),
+    ]);
     const board = $("slotsBoard");
     if (!avail.slots.length) {
       board.innerHTML = '<div class="muted">当日暂无可预约时段（非营业日）</div>';
@@ -502,8 +514,6 @@
       });
     }
 
-    const showAll = $("calShowAllDates").checked;
-    const appts = await api(showAll ? "/api/appointments" : `/api/appointments?date=${encodeURIComponent(dateVal)}`);
     $("apptCountLabel").textContent = `${appts.items.length} 条`;
     const list = $("appointmentsList");
     if (!appts.items.length) {
@@ -537,8 +547,9 @@
     list.querySelectorAll("[data-cancel]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         try {
-          await api(`/api/appointments/${btn.dataset.cancel}`, { method: "DELETE" });
-          showToast("已取消预约并释放时段");
+          const res = await api(`/api/appointments/${btn.dataset.cancel}`, { method: "DELETE" });
+          const wlCount = (res.waitlist_matches || []).length;
+          showToast(wlCount ? `已取消预约并标记 ${wlCount} 条候补待通知` : "已取消预约并释放时段");
           loadCalendar();
         } catch (err) {
           showToast(err.message);
@@ -588,6 +599,114 @@
       });
     });
   }
+
+  async function loadWaitlist() {
+    const statusVal = $("wlStatusFilter").value;
+    const qs = statusVal ? `?status=${encodeURIComponent(statusVal)}` : "";
+    const res = await api(`/api/waitlist${qs}`);
+    const items = res.items || [];
+    const box = $("waitlistList");
+    if (!items.length) {
+      box.innerHTML = '<div class="muted">当前无匹配的候补记录</div>';
+      return;
+    }
+    const statusPill = {
+      waiting: ["pill-idle", "等待中"],
+      notified: ["pill-warn", "待通知"],
+      booked: ["pill-ok", "已转正"],
+      cancelled: ["pill-err", "已取消"],
+    };
+    box.innerHTML = items
+      .map((w) => {
+        const [cls, label] = statusPill[w.status] || ["pill-idle", w.status];
+        const canAct = w.status === "waiting" || w.status === "notified";
+        const timePart = w.preferred_time ? ` ${w.preferred_time}` : " 任意时段";
+        return `
+          <div class="waitlist-item ${w.status === "notified" ? "is-notified" : ""}">
+            <div class="waitlist-item-head">
+              <div><strong>${escapeHtml(w.customer_name)}</strong> · ${escapeHtml(w.service)}</div>
+              <span class="pill ${cls}">${escapeHtml(label)}</span>
+            </div>
+            <div class="hint-text">
+              <code>${escapeHtml(w.id)}</code> · ${escapeHtml(w.desired_date)}${escapeHtml(timePart)} (${w.duration_min}分钟) · ${escapeHtml(w.phone_masked)}
+            </div>
+            ${w.notified_by_appt_id ? `<div class="hint-text">已由预约 <code>${escapeHtml(w.notified_by_appt_id)}</code> 释放空档</div>` : ""}
+            ${
+              canAct
+                ? `<div class="waitlist-item-actions">
+                     <button type="button" class="btn btn-sm btn-primary" data-wl-promote="${escapeHtml(w.id)}">转正预约</button>
+                     <button type="button" class="btn btn-sm btn-outline" data-wl-notify="${escapeHtml(w.id)}">提醒外呼</button>
+                     <button type="button" class="btn btn-sm btn-danger" data-wl-cancel="${escapeHtml(w.id)}">取消</button>
+                   </div>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("");
+
+    box.querySelectorAll("[data-wl-promote]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/waitlist/${btn.dataset.wlPromote}/promote`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          showToast(`已转为正式预约 ${res.appointment.id}`);
+          loadCalendar();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    box.querySelectorAll("[data-wl-notify]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/waitlist/${btn.dataset.wlNotify}/notify`, { method: "POST" });
+          showToast(`已触发${res.status === "queued" ? "Twilio" : "模拟"}空位提醒 · ${res.call_id}`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    box.querySelectorAll("[data-wl-cancel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/api/waitlist/${btn.dataset.wlCancel}`, { method: "DELETE" });
+          showToast("已取消候补记录");
+          loadWaitlist();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+  }
+
+  $("wlStatusFilter").addEventListener("change", loadWaitlist);
+  $("wlRefreshBtn").addEventListener("click", loadWaitlist);
+  $("waitlistForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const created = await api("/api/waitlist", {
+        method: "POST",
+        body: JSON.stringify({
+          customer_name: $("wlNameInput").value.trim(),
+          phone: $("wlPhoneInput").value.trim(),
+          service: $("wlServiceSelect").value,
+          desired_date: $("wlDateInput").value,
+          preferred_time: $("wlTimeInput").value || "",
+        }),
+      });
+      showToast(`已加入候补队列：${created.id}`);
+      $("wlNameInput").value = "";
+      $("wlPhoneInput").value = "";
+      loadWaitlist();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   $("calRefreshBtn").addEventListener("click", loadCalendar);
   $("calShowAllDates").addEventListener("change", loadCalendar);
@@ -763,6 +882,7 @@
       .join("");
     $("calServiceSelect").innerHTML = opts;
     $("bookServiceSelect").innerHTML = opts;
+    $("wlServiceSelect").innerHTML = opts;
   }
 
   function addServiceRow(svc = { name: "", aliases: [], duration_min: 30, price: 0 }) {
@@ -803,6 +923,7 @@
     $("tplBooking").value = t.booking_confirmed || "";
     $("tplReschedule").value = t.reschedule_confirmed || "";
     $("tplCancel").value = t.cancel_confirmed || "";
+    $("tplWaitlist").value = t.waitlist_confirmed || "";
     $("tplEscalate").value = t.escalate || "";
     $("tplFallback").value = t.fallback || "";
   }
@@ -839,6 +960,7 @@
             booking_confirmed: $("tplBooking").value,
             reschedule_confirmed: $("tplReschedule").value,
             cancel_confirmed: $("tplCancel").value,
+            waitlist_confirmed: $("tplWaitlist").value,
             escalate: $("tplEscalate").value,
             fallback: $("tplFallback").value,
           },
@@ -864,6 +986,7 @@
       v.classList.toggle("active", v.id === `view-${target}`);
     });
     $("calDateInput").value = state.selectedDate;
+    $("wlDateInput").value = state.selectedDate;
     $("bookStartAtInput").value = `${state.selectedDate}T15:00`;
     await loadHealth();
     await loadSettings();

@@ -243,16 +243,16 @@ textarea:focus-visible {
 .overview-shell {
   max-width: 1200px;
   margin: 0 auto;
-  padding: 14px 0 18px;
+  padding: 6px 0 8px;
   display: flex;
   flex-direction: column;
-  gap: 26px;
+  gap: 18px;
 }
 
 .hero-split {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.95fr);
-  gap: 40px;
+  gap: 36px;
   align-items: center;
 }
 
@@ -278,20 +278,20 @@ textarea:focus-visible {
 }
 
 .hero-title {
-  margin: 0 0 12px;
-  font-size: clamp(28px, 3vw, 40px);
+  margin: 0 0 10px;
+  font-size: clamp(28px, 2.9vw, 38px);
   font-weight: 800;
-  line-height: 1.18;
+  line-height: 1.16;
   letter-spacing: -0.025em;
   color: var(--text);
 }
 
 .hero-desc {
-  margin: 0 0 20px;
-  font-size: 14.5px;
-  line-height: 1.62;
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 1.6;
   color: var(--text-secondary);
-  max-width: 52ch;
+  max-width: 54ch;
 }
 
 .hero-actions {
@@ -299,7 +299,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 
 .btn {
@@ -402,8 +402,8 @@ textarea:focus-visible {
 .live-snapshot {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-  padding-top: 20px;
+  gap: 14px;
+  padding-top: 14px;
   border-top: 1px solid var(--border);
 }
 
@@ -429,11 +429,11 @@ textarea:focus-visible {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
-  padding: 22px;
+  padding: 18px 20px;
   box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .preview-head {
@@ -484,7 +484,7 @@ textarea:focus-visible {
   background: var(--surface-alt);
   border: 1px solid var(--border);
   color: var(--text);
-  margin-right: 16px;
+  margin-right: 0;
   border-bottom-left-radius: 4px;
 }
 
@@ -555,7 +555,7 @@ textarea:focus-visible {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 28px;
-  padding-top: 20px;
+  padding-top: 16px;
   border-top: 1px solid var(--border);
 }
 
@@ -597,7 +597,7 @@ textarea:focus-visible {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
-  padding: 18px 24px;
+  padding: 16px 22px;
   box-shadow: var(--shadow-sm);
 }
 
@@ -607,7 +607,7 @@ textarea:focus-visible {
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 11px;
 }
 
 .evidence-head h2 {
@@ -626,8 +626,8 @@ textarea:focus-visible {
 .ledger-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 20px;
-  padding: 14px 0;
+  gap: 18px;
+  padding: 11px 0;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
 }
@@ -1191,7 +1191,7 @@ textarea:focus-visible {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .slots-board {
@@ -1254,6 +1254,61 @@ textarea:focus-visible {
 .appt-actions {
   display: flex;
   gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Waitlist section in Calendar */
+.waitlist-section {
+  margin-top: 16px;
+}
+
+.waitlist-form-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 0.85fr) auto;
+  gap: 10px;
+  align-items: end;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.wl-submit-btn {
+  min-height: 38px;
+  padding: 8px 16px;
+}
+
+.waitlist-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 10px;
+}
+
+.waitlist-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.waitlist-item.is-notified {
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+.waitlist-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.waitlist-item-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 /* View 4: Logs & Evidence */
@@ -1474,6 +1529,9 @@ textarea:focus-visible {
   .desk-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
+  .waitlist-form-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
   .panel-right {
     grid-column: 1 / -1;
     min-height: auto;
@@ -1527,7 +1585,9 @@ textarea:focus-visible {
   .settings-grid,
   .workflow-band,
   .ledger-grid,
-  .kpi-strip {
+  .kpi-strip,
+  .waitlist-form-row,
+  .waitlist-list {
     grid-template-columns: 1fr;
   }
   .ledger-cell {
