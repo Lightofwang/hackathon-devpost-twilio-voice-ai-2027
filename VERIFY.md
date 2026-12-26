@@ -1,9 +1,9 @@
 # VERIFY.md — worker verification gate
 
-- tests: exit=0 Ran 25 tests in 0.613s  OK
-- server start: /usr/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 43531
+- tests: exit=0 Ran 28 tests in 0.753s  OK
+- server start: /usr/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 51075
 - health /api/health: 200 OK
-- homepage /: status=200 bytes=29628 title='CallDesk — 语音预约与工单调度台' (snapshot: verify-homepage.html)
+- homepage /: status=200 bytes=31943 title='CallDesk — 语音预约与工单调度台' (snapshot: verify-homepage.html)
 - screenshot: verify-homepage.png (ok)
 - screenshot published to docs/screenshot-home.png (hub card)
 - endpoint POST /api/calls/outbound: in OpenAPI ok
@@ -21,5 +21,6 @@
 - endpoint PUT /api/settings: in OpenAPI ok
 - COVERAGE.md: present, 0 incomplete item(s)
 - README.md: stale-state markers none
+- README.md: approved-style violations none
 
-Result: PASS (2026-12-23T02:08:28.347773+00:00)
+Result: PASS (2026-12-26T02:07:23.530761+00:00)
