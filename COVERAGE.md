@@ -91,3 +91,41 @@ Audited `before-home.png` and every post-change view via headless Chromium (`144
 ### Honest Failures & Cost Disclosure
 - **6 OOD rule-engine failures (`S33`–`S36`, `S49`–`S50`)**: Vague non-clock time (`傍晚下班后左右`), simultaneous 2-person booking, forgotten caller identity & appointment ID, weather-conditional rescheduling, double-negation service exclusion (`别约洗头也别约剪发`), and back-to-back dual-service duration chaining (`剪发和深度洗护连着一起做`).
 - **Cost & live telephony**: All tests and controlled experiments ran offline at **$0.00** external API cost; real Twilio PSTN dialing and live paid LLM comparisons were not executed in this offline environment.
+
+## 7. Improvement Round Record (2026-12-26 · 28 Tests Passing)
+
+### Features Added / Expanded
+- **Waitlist & Slot-Release Callback Queue** ([app/db.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/db.py), [app/models.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/models.py), [app/tools.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/tools.py), [app/brain.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/brain.py), [app/twilio_relay.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/twilio_relay.py), [app/main.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/main.py)):
+  - Added SQLite `waitlist` table (plus seeded demo entry `WL-DEMO01` for tomorrow 10:30 `深度洗护`), `waitlist_confirmed` template, and REST routes `GET /api/waitlist`, `POST /api/waitlist` (idempotent, masked phone only), `POST /api/waitlist/{waitlist_id}/promote` (atomic conflict-checked booking), `POST /api/waitlist/{waitlist_id}/notify` (server-side outbound reminder call using DB phone without exposing raw phone to browser), and `DELETE /api/waitlist/{waitlist_id}` (`WL-...` 400/404 validation).
+  - Hooked `notify_waitlist_for_released_slot` into `cancel_appointment`, `reschedule_appointment`, `PATCH /api/appointments/{id}`, and `DELETE /api/appointments/{id}` so cancelling or moving an appointment automatically marks overlapping `waiting` entries as `notified`, publishes SSE `waitlist_notified`, and exposes only `phone_masked` (`waitlist_matches`).
+  - Added `waitlist` intent in `DialogueBrain` with `last_conflict_date`/`last_conflict_time`/`last_conflict_service`/`last_conflict_duration` preservation so a caller who hits a conflict or closed/full day can reply `"那帮我登记候补吧"` on Turn 2. Privacy check: caller-facing cancel reply only states the count of matched waitlist entries, never exposing another customer's name or phone.
+- **Back-to-Back Multi-Service Combo Booking & Negation Guard** ([app/brain.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/brain.py), [app/tools.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/tools.py), [app/main.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/main.py)):
+  - Added `_scan_service_mentions`, `extract_services`, `extract_negated_services`, and `resolve_combo_service` (`"剪发造型 + 深度洗护"`, summed `75` min contiguous duration), plus optional `duration_min` on `check_availability` / `GET /api/availability`.
+  - Fixed the fallback-to-book guard that previously blocked `"连着一起做"` because `"一起"` overlapped with group-booking guards (`两位/两个人`); combo booking now genuinely enforces the full 75-minute overlap window and resets back to single-service duration when switching services.
+  - Added negated service exclusion guard so utterances like `"别约洗头也别约剪发"` safely refuse to book excluded services and list remaining valid options instead of guessing blindly.
+- **Tests added**: 3 new comprehensive tests (`test_waitlist_cascade_promote_and_combo_duration`, `test_waitlist_conflict_followup_combo_booking_and_negation_guard`, `test_waitlist_rest_lifecycle_privacy_and_combo_availability`) → **28/28 passing**.
+
+### Controlled Experiment Change (Before → After)
+- Expanded [experiment.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/experiment.py) from **50 → 62 scenarios** (+12 `waitlist_and_combo` scenarios `S51`–`S62` covering single-turn/conflict/closed-day/English/2-turn/idempotent waitlist, release notification & non-false-notification, reschedule release, 75-min combo overlap guard, combo-to-single reset, and promote conflict lifecycle including pre-cancel `SLOT_CONFLICT` + post-promote `WAITLIST_ALREADY_BOOKED`), tightened `S50` to verify `service == '剪发造型 + 深度洗护'` and `duration_min == 75`, and added measured metric **Waitlist & Combo Accuracy**.
+
+| Metric | Before (50 Scenarios) | After (62 Scenarios) | Baselines (62 Scenarios: Stateless / Guarded 1-Turn) |
+| --- | --- | --- | --- |
+| End-to-End Task Completion | 44/50 (88.0%) | **57/62 (91.9%)** | 20/62 (32.3%) / 27/62 (43.5%) |
+| Multi-Turn Slot Retention | 6/6 (100.0%) | **6/6 (100.0%)** | 2/6 (33.3%) / 2/6 (33.3%) |
+| Recovery & Disambiguation | 6/6 (100.0%) | **6/6 (100.0%)** | 2/6 (33.3%) / 4/6 (66.7%) |
+| Context, Lookup & Takeover | 12/12 (100.0%) | **12/12 (100.0%)** | 1/12 (8.3%) / 1/12 (8.3%) |
+| Waitlist & Combo Accuracy | N/A (new metric) | **13/13 (100.0%)** | 1/13 (7.7%) / 2/13 (15.4%) |
+| Constraint / Idempotency Violations | 0 | **0** | 11 / 1 |
+| Raw Phone PII Leaks | 0 | **0** | 3 / 0 |
+| Latency (Mean / P95 / P99 ms) | 0.711 / 1.221 / 1.729 | **0.802 / 1.273 / 1.936** | 0.338/0.430/4.627 / 0.386/0.756/1.014 |
+| External LLM/API Cost | $0.00 | **$0.00** | $0.00 / $0.00 |
+
+### Design & Visual Audit Problems Fixed
+Preserved the owner-approved CallDesk light five-view visual identity (slate/cobalt/emerald, inline SVG icons with uniform 1.75px stroke, zero emoji) and inspected `before-home.png`, `after-home.png`, `after-home-final.png`, `after-calendar.png`, `after-calendar-seeded.png`, `after-desk.png`, `after-logs.png`, `after-settings.png`, and `after-mobile.png` (`390×844`) via headless Chromium:
+1. **Above-the-fold clipping & orphan wraps on Overview (`before-home.png` → `after-home-final.png`)**: At `1440×900`, the bottom `evidence-footnote` was half-clipped at the fold with a scrollbar, `工作\n台。`, `历。`, and `落。` wrapped as single-character orphans, and the second ledger cell wrapped `基线\n15.4%）` onto two lines. Tightened `.overview-shell` vertical spacing and copy so all four ledger cells align on one row and the complete overview fits cleanly inside `1440×900` with zero scrollbar (published to [docs/screenshot-home.png](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/docs/screenshot-home.png)).
+2. **Calendar waitlist panel alignment & blank render flash (`after-calendar.png` → `after-calendar-seeded.png`)**: Added the full-width `候补队列与空档回补` panel below `.calendar-grid`, fixed the `加入候补` button height mismatch (`36px` → `min-height: 38px`) to align with adjacent inputs, switched `.calendar-grid` to `align-items: stretch` so both upper cards share a crisp bottom baseline, and fetched availability/appointments/waitlist concurrently via `Promise.all` to remove the sequential blank waitlist render.
+3. **Cross-view feature wiring**: Added `登记候补(冲突后)` and `连做(剪发+洗护)` chips to Call Desk, `waitlist_joined` filter to Call Logs, `候补排队` live stat on Overview, and `waitlist_confirmed` template editor to Settings.
+
+### Honest Failures & Cost Disclosure
+- **5 remaining OOD rule-engine boundaries (`S33`–`S36`, `S49`)**: Vague non-clock time (`傍晚下班后左右`), simultaneous 2-person group booking (`约两位师傅`), forgotten caller identity & appointment ID, weather-conditional rescheduling, and ambiguous double-negation service exclusion (`别约洗头也别约剪发` — engine now safely refuses to book excluded services and asks the caller to pick from remaining options instead of blindly guessing `常规咨询`/`设备检修`).
+- **Cost & live telephony**: All tests and controlled experiments ran offline at **$0.00** external API cost; real Twilio PSTN dialing and live paid LLM comparisons were not executed in this offline environment.
