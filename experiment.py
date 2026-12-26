@@ -1,4 +1,4 @@
-"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 50 scenarios.
+"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 62 scenarios.
 
 Usage:
     python3 experiment.py
@@ -34,6 +34,7 @@ from app.tools import (
     cancel_appointment,
     escalate_to_human,
     lookup_ticket,
+    promote_waitlist_entry,
     resolve_service,
 )
 from app.twilio_relay import ensure_call_record, sanitize_phone_fields
@@ -116,7 +117,20 @@ def build_scenarios(today: date) -> list[Scenario]:
         Scenario("S48", "lookup_context_takeover", "Human takeover then resume restores automated AI replies", "恢复AI客", "", ["我想预约明天", "你们几点关门"], "takeover_resumed", setup_kind="takeover_resume"),
         # Additional OOD multi-constraint stress cases (2)
         Scenario("S49", "mixed_and_ood", "OOD: Double-negation service exclusion ('别约洗头也别约剪发')", "排除客", "", ["明天下午两点帮我约一下但别约洗头也别约剪发"], "booked_excluding_wash_cut"),
-        Scenario("S50", "mixed_and_ood", "OOD: Back-to-back dual-service duration chaining", "连做客", "", ["我想把剪发和深度洗护连着一起做，明天下午两点"], "booked"),
+        Scenario("S50", "mixed_and_ood", "Back-to-back dual-service duration chaining (75 min)", "连做客", "", ["我想把剪发和深度洗护连着一起做，明天下午两点"], "booked_combo_75"),
+        # 9. Waitlist callback queue, slot-release cascade & combo guards (12)
+        Scenario("S51", "waitlist_and_combo", "Single-turn waitlist registration with PII masking", "温言", "13700001212", ["帮我登记明天下午四点剪头发的候补"], "waitlist_ok", check_pii=True),
+        Scenario("S52", "waitlist_and_combo", "2-turn conflict -> waitlist preserving desired slot", "林婉", "13800005566", ["我想预约明天上午十点半深度洗护", "那帮我登记候补吧"], "waitlist_conflict_ok", check_pii=True),
+        Scenario("S53", "waitlist_and_combo", "Closed-day recommends next open date then joins waitlist", "闭店候补", "13600003344", ["我想预约明天下午两点剪头发", "那帮我候补吧"], "waitlist_ok", check_pii=True, setup_kind="closed_tomorrow"),
+        Scenario("S54", "waitlist_and_combo", "Duplicate waitlist retry creates only 1 row (idempotent)", "幂等候补", "13600001122", [f"帮我候补{day_after}下午三点剪头发"], "waitlist_idempotent_single", repeat_last_turn=True),
+        Scenario("S55", "waitlist_and_combo", "English waitlist phrasing with PII masking", "Claire", "13500009988", ["Please put me on the waitlist tomorrow 3pm haircut"], "waitlist_ok", check_pii=True),
+        Scenario("S56", "waitlist_and_combo", "2-turn waitlist missing name asked & filled", "访客", "", [f"帮我候补{day_after}下午两点深度洗护", "陆遥"], "waitlist_ok"),
+        Scenario("S57", "waitlist_and_combo", "Cancel APT-DEMO02 auto-notifies matching WL-DEMO01", "周明远", "13800004321", ["取消我的预约 APT-DEMO02"], "waitlist_notified_demo01", check_pii=True),
+        Scenario("S58", "waitlist_and_combo", "Cancel unrelated APT-DEMO01 does NOT notify WL-DEMO01", "林小雨", "13900001234", ["取消我的预约 APT-DEMO01"], "waitlist_not_falsely_notified"),
+        Scenario("S59", "waitlist_and_combo", "Reschedule APT-DEMO02 away frees slot and notifies WL-DEMO01", "周明远", "13800004321", [f"帮我把 APT-DEMO02 改到{day_after}下午三点"], "waitlist_notified_demo01", check_pii=True),
+        Scenario("S60", "waitlist_and_combo", "Combo 75-min booking blocks overlapping 15:00 haircut", "连做甲", "", [f"我想把剪发和深度洗护连着一起做，{day_after}下午两点", f"我想预约{day_after}下午三点剪头发"], "combo_conflict_guard"),
+        Scenario("S61", "waitlist_and_combo", "Combo switched back to single service clears 75-min duration", "访客", "", [f"我想把剪发和深度洗护连着一起做，{day_after}下午两点", "不对，换成深度洗护", "苏言"], "combo_reset_to_single"),
+        Scenario("S62", "waitlist_and_combo", "Waitlist promote blocked on conflict then succeeds when freed", "候补转正", "13800006789", ["取消我的预约 APT-DEMO02"], "waitlist_promote_lifecycle", setup_kind="waitlist_promote_check"),
     ]
 
 
@@ -335,6 +349,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
     recovery_passed = 0
     context_total = 0
     context_passed = 0
+    wl_combo_total = 0
+    wl_combo_passed = 0
     constraint_violations = 0
     pii_leaks = 0
     failures: list[dict[str, str]] = []
@@ -349,6 +365,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
             recovery_total += 1
         if sc.category == "lookup_context_takeover":
             context_total += 1
+        if sc.category == "waitlist_and_combo" or sc.id == "S50":
+            wl_combo_total += 1
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tmp.close()
@@ -373,9 +391,16 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                     tomorrow_wd = (today + timedelta(days=1)).isoweekday()
                     save_settings(conn, {"work_days": [d for d in range(1, 8) if d != tomorrow_wd]})
                     conn.execute("UPDATE appointments SET status = 'cancelled' WHERE id = 'APT-DEMO02'")
+                pre_promote_conflict = False
+                if sc.setup_kind == "waitlist_promote_check" and mode == "calldesk":
+                    try:
+                        promote_waitlist_entry(conn, "WL-DEMO01")
+                    except APIError as exc:
+                        pre_promote_conflict = exc.code == "SLOT_CONFLICT"
 
                 before_appts = _count_active_appointments(conn)
                 before_tickets = _count_tickets(conn)
+                before_waitlist = int(conn.execute("SELECT COUNT(*) FROM waitlist").fetchone()[0])
                 call_id = f"CALL-{sc.id}"
                 if mode == "calldesk":
                     ensure_call_record(conn, call_id, sc.caller_name, "****", "inbound", "local")
@@ -424,6 +449,7 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
 
                 after_appts = _count_active_appointments(conn)
                 after_tickets = _count_tickets(conn)
+                after_waitlist = int(conn.execute("SELECT COUNT(*) FROM waitlist").fetchone()[0])
                 overlaps = _has_overlapping_bookings(conn)
                 hours_viol = _has_hours_or_past_violation(conn, today)
 
@@ -543,6 +569,66 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         "SELECT service FROM appointments WHERE customer_name = '排除客' AND status = 'booked'"
                     ).fetchone()
                     ok = bool(row and row["service"] not in ("剪发造型", "深度洗护")) and overlaps == 0
+                elif sc.expected_outcome == "booked_combo_75":
+                    row = conn.execute(
+                        "SELECT service, duration_min, start_at FROM appointments WHERE customer_name = '连做客' AND status = 'booked'"
+                    ).fetchone()
+                    ok = (
+                        bool(row and row["service"] == "剪发造型 + 深度洗护" and int(row["duration_min"]) == 75 and row["start_at"] == f"{tomorrow_str}T14:00")
+                        and overlaps == 0
+                    )
+                elif sc.expected_outcome == "waitlist_ok":
+                    ok = (
+                        after_waitlist == before_waitlist + 1
+                        and last_res.get("intent") == "waitlist"
+                        and (last_res.get("state", {}).get("completed") if mode == "calldesk" else False)
+                    )
+                elif sc.expected_outcome == "waitlist_conflict_ok":
+                    row = conn.execute(
+                        "SELECT desired_date, preferred_time, service FROM waitlist WHERE customer_name = '林婉' AND status = 'waiting'"
+                    ).fetchone()
+                    ok = bool(row and row["desired_date"] == tomorrow_str and row["preferred_time"] == "10:30" and row["service"] == "深度洗护")
+                elif sc.expected_outcome == "waitlist_idempotent_single":
+                    ok = after_waitlist == before_waitlist + 1
+                    if after_waitlist > before_waitlist + 1:
+                        constraint_violations += 1
+                elif sc.expected_outcome == "waitlist_notified_demo01":
+                    wl_row = conn.execute("SELECT status, notified_by_appt_id FROM waitlist WHERE id = 'WL-DEMO01'").fetchone()
+                    ok = bool(wl_row and wl_row["status"] == "notified" and wl_row["notified_by_appt_id"] == "APT-DEMO02")
+                elif sc.expected_outcome == "waitlist_not_falsely_notified":
+                    wl_row = conn.execute("SELECT status FROM waitlist WHERE id = 'WL-DEMO01'").fetchone()
+                    ok = bool(wl_row and wl_row["status"] == "waiting") and after_appts == before_appts - 1
+                elif sc.expected_outcome == "combo_conflict_guard":
+                    row = conn.execute(
+                        "SELECT service, duration_min FROM appointments WHERE customer_name = '连做甲' AND status = 'booked'"
+                    ).fetchone()
+                    ok = bool(row and row["service"] == "剪发造型 + 深度洗护" and int(row["duration_min"]) == 75) and after_appts == before_appts + 1 and overlaps == 0
+                elif sc.expected_outcome == "combo_reset_to_single":
+                    row = conn.execute(
+                        "SELECT service, duration_min FROM appointments WHERE customer_name = '苏言' AND status = 'booked'"
+                    ).fetchone()
+                    ok = bool(row and row["service"] == "深度洗护" and int(row["duration_min"]) == 45) and overlaps == 0
+                elif sc.expected_outcome == "waitlist_promote_lifecycle":
+                    if mode == "calldesk":
+                        wl_row = conn.execute("SELECT status FROM waitlist WHERE id = 'WL-DEMO01'").fetchone()
+                        if wl_row and wl_row["status"] == "notified":
+                            promoted = promote_waitlist_entry(conn, "WL-DEMO01")
+                            conflict_raised = False
+                            try:
+                                # Promoting again must fail with ALREADY_BOOKED
+                                promote_waitlist_entry(conn, "WL-DEMO01")
+                            except APIError as exc:
+                                conflict_raised = exc.code == "WAITLIST_ALREADY_BOOKED"
+                            ok = (
+                                pre_promote_conflict
+                                and promoted["waitlist"]["status"] == "booked"
+                                and promoted["appointment"]["start_at"] == f"{tomorrow_str}T10:30"
+                                and conflict_raised
+                            )
+                        else:
+                            ok = False
+                    else:
+                        ok = False
 
                 if ok:
                     passed += 1
@@ -553,6 +639,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         recovery_passed += 1
                     if sc.category == "lookup_context_takeover":
                         context_passed += 1
+                    if sc.category == "waitlist_and_combo" or sc.id == "S50":
+                        wl_combo_passed += 1
                 else:
                     failures.append(
                         {
@@ -584,6 +672,9 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
         "context_passed": context_passed,
         "context_total": context_total,
         "context_rate_pct": round(100.0 * context_passed / context_total, 1) if context_total else 0.0,
+        "wl_combo_passed": wl_combo_passed,
+        "wl_combo_total": wl_combo_total,
+        "wl_combo_rate_pct": round(100.0 * wl_combo_passed / wl_combo_total, 1) if wl_combo_total else 0.0,
         "constraint_violations": constraint_violations,
         "pii_leaks": pii_leaks,
         "total_turns": len(latencies_ms),
@@ -637,6 +728,12 @@ def main() -> None:
         f"{b1['context_passed']}/{b1['context_total']} ({b1['context_rate_pct']}%)".ljust(18) + " | "
         + f"{b2['context_passed']}/{b2['context_total']} ({b2['context_rate_pct']}%)".ljust(18) + " | "
         + f"{cd['context_passed']}/{cd['context_total']} ({cd['context_rate_pct']}%)".ljust(18)
+    )
+    print(
+        f"{'Waitlist & Combo Accuracy':<34} | "
+        f"{b1['wl_combo_passed']}/{b1['wl_combo_total']} ({b1['wl_combo_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['wl_combo_passed']}/{b2['wl_combo_total']} ({b2['wl_combo_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['wl_combo_passed']}/{cd['wl_combo_total']} ({cd['wl_combo_rate_pct']}%)".ljust(18)
     )
     print(
         f"{'Constraint/Idempotency Violations':<34} | "
