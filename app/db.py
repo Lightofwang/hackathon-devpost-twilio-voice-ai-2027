@@ -30,6 +30,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "booking_confirmed": "已为{customer_name}预约{start_at}的{service}（时长{duration_min}分钟），预约号 {appointment_id}。",
         "reschedule_confirmed": "已将您的预约（{appointment_id}）改期至 {start_at}。",
         "cancel_confirmed": "已为您取消预约（{appointment_id}），该时段已重新释放。",
+        "waitlist_confirmed": "已为您登记候补（{waitlist_id}），日期 {desired_date}{time_label}，项目 {service}。一旦有空位释放，系统会第一时间提醒门店回电。",
         "escalate": "好的，已为您创建人工跟进工单 {ticket_id}，客服人员预计{eta}回电联系您。",
         "fallback": "抱歉我没完全听清。您可以说“预约明天下午三点剪头发”、“改期”、“取消预约”、“查工单 TK-1001”或“转人工”。",
     },
@@ -155,6 +156,25 @@ def init_db(db_path: str, seed: bool = True) -> None:
                 result_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS waitlist (
+                id TEXT PRIMARY KEY,
+                customer_name TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                phone_masked TEXT NOT NULL DEFAULT '****',
+                service TEXT NOT NULL,
+                desired_date TEXT NOT NULL,
+                preferred_time TEXT NOT NULL DEFAULT '',
+                duration_min INTEGER NOT NULL DEFAULT 30,
+                status TEXT NOT NULL DEFAULT 'waiting',
+                notified_by_appt_id TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                call_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_waitlist_date_status ON waitlist(desired_date, status);
             """
         )
         if seed:
@@ -244,6 +264,32 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             sample_appts,
+        )
+
+    existing_waitlist = conn.execute("SELECT COUNT(*) FROM waitlist").fetchone()[0]
+    if existing_waitlist == 0:
+        tomorrow_str = (local_now().date() + timedelta(days=1)).isoformat()
+        conn.execute(
+            """
+            INSERT INTO waitlist (
+                id, customer_name, phone, phone_masked, service, desired_date,
+                preferred_time, duration_min, status, notified_by_appt_id, notes, call_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, '', ?, ?)
+            """,
+            (
+                "WL-DEMO01",
+                "顾清欢",
+                "13700006789",
+                "***6789",
+                "深度洗护",
+                tomorrow_str,
+                "10:30",
+                45,
+                "示例候补：若 APT-DEMO02 取消将自动标为待通知",
+                now_iso,
+                now_iso,
+            ),
         )
 
     existing_calls = conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]

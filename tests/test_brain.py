@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from unittest.mock import patch
 
 from app.brain import DialogueBrain, detect_intent, extract_date, extract_time
+from app.twilio_relay import sanitize_phone_fields
 from app.config import AppConfig
 from app.db import db_session, init_db
 from app.twilio_relay import ensure_call_record
@@ -340,6 +341,78 @@ class TestDialogueBrain(unittest.TestCase):
             self.assertTrue(c3["state"]["completed"])
             self.assertIn(f"{day_after}T16:30", c3["reply"])
             self.assertIn("林辰", c3["reply"])
+
+    def test_waitlist_conflict_followup_combo_booking_and_negation_guard(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # 1. Hit conflict on seeded tomorrow 10:30 then join waitlist on Turn 2
+            ensure_call_record(conn, "CALL-WL01", "林婉", "***5566", "inbound", "local")
+            c1 = self.brain.process_turn(
+                conn,
+                "CALL-WL01",
+                "我想预约明天上午十点半深度洗护",
+                state={},
+                caller_name="林婉",
+                caller_phone="13800005566",
+                turn_index=1,
+            )
+            self.assertFalse(c1["state"]["completed"])
+            self.assertIn("登记候补", c1["reply"])
+            c2 = self.brain.process_turn(
+                conn,
+                "CALL-WL01",
+                "那帮我登记候补吧",
+                state=c1["state"],
+                caller_name="林婉",
+                caller_phone="13800005566",
+                turn_index=2,
+            )
+            self.assertEqual(c2["intent"], "waitlist")
+            self.assertTrue(c2["state"]["completed"])
+            self.assertIn("WL-", c2["reply"])
+            self.assertIn(tomorrow, c2["reply"])
+            self.assertIn("10:30", c2["reply"])
+            self.assertNotIn("13800005566", c2["reply"])
+            self.assertNotIn("13800005566", str(c2["tool_calls"]))
+            self.assertNotIn("13800005566", str(sanitize_phone_fields(c2["state"])))
+
+            # 2. Combo dual-service booking chains 30 + 45 = 75 min contiguous duration
+            ensure_call_record(conn, "CALL-COMBO01", "沈舟", "****", "inbound", "local")
+            combo_res = self.brain.process_turn(
+                conn,
+                "CALL-COMBO01",
+                "我想把剪发和深度洗护连着一起做，后天下午两点",
+                state={},
+                caller_name="沈舟",
+                turn_index=1,
+            )
+            self.assertEqual(combo_res["intent"], "book")
+            self.assertTrue(combo_res["state"]["completed"])
+            self.assertIn("剪发造型 + 深度洗护", combo_res["reply"])
+            self.assertIn("75", combo_res["reply"])
+            row = conn.execute(
+                "SELECT service, duration_min, start_at FROM appointments WHERE customer_name = '沈舟'"
+            ).fetchone()
+            self.assertEqual(row["service"], "剪发造型 + 深度洗护")
+            self.assertEqual(int(row["duration_min"]), 75)
+            self.assertEqual(row["start_at"], f"{day_after}T14:00")
+
+            # 3. Negated service exclusion refuses to book excluded services
+            ensure_call_record(conn, "CALL-NEG01", "许诺", "****", "inbound", "local")
+            neg_res = self.brain.process_turn(
+                conn,
+                "CALL-NEG01",
+                "明天下午两点帮我约一下但别约洗头也别约剪发",
+                state={},
+                caller_name="许诺",
+                turn_index=1,
+            )
+            self.assertFalse(neg_res["state"]["completed"])
+            self.assertIn("已排除", neg_res["reply"])
+            self.assertIn("常规咨询", neg_res["reply"])
+            count_neg = conn.execute("SELECT COUNT(*) FROM appointments WHERE customer_name = '许诺'").fetchone()[0]
+            self.assertEqual(count_neg, 0)
 
 
 if __name__ == "__main__":

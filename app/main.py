@@ -25,6 +25,8 @@ from app.models import (
     OutboundCallRequest,
     SettingsUpdateRequest,
     SimulateCallRequest,
+    WaitlistCreateRequest,
+    WaitlistPromoteRequest,
     error_payload,
 )
 from app.tools import (
@@ -32,12 +34,17 @@ from app.tools import (
     _has_conflict,
     _parse_hhmm,
     _row_to_appointment,
+    add_to_waitlist,
     book_appointment,
     cancel_appointment,
+    cancel_waitlist_entry,
     check_availability,
     get_caller_context,
+    list_waitlist,
     lookup_ticket,
     normalize_start_at,
+    notify_waitlist_for_released_slot,
+    promote_waitlist_entry,
     resolve_service,
 )
 from app.twilio_relay import (
@@ -56,6 +63,7 @@ _RESOURCE_ID_PATTERNS: dict[str, re.Pattern[str]] = {
     "call": re.compile(r"^(CALL-[A-Z0-9_-]+|CA[0-9a-fA-F]{6,})$"),
     "appointment": re.compile(r"^APT-[A-Z0-9_-]+$", re.IGNORECASE),
     "ticket": re.compile(r"^TK-[A-Z0-9_-]+$", re.IGNORECASE),
+    "waitlist": re.compile(r"^WL-[A-Z0-9_-]+$", re.IGNORECASE),
 }
 
 
@@ -406,9 +414,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     async def availability(
         date: str = Query(..., description="YYYY-MM-DD"),
         service: Optional[str] = Query(default=None),
+        duration_min: Optional[int] = Query(default=None, ge=5, le=480),
     ) -> dict[str, Any]:
         with db_session(cfg.db_path) as conn:
-            return check_availability(conn, date_str=date, service=service)
+            return check_availability(conn, date_str=date, service=service, duration_min=duration_min)
 
     @application.get("/api/appointments")
     async def list_appointments(
@@ -530,7 +539,36 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 ),
             )
             updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
-            return _row_to_appointment(updated)
+            result = _row_to_appointment(updated)
+            matches: list[dict[str, Any]] = []
+            if row["status"] != "cancelled" and new_status == "cancelled":
+                matches = notify_waitlist_for_released_slot(
+                    conn,
+                    released_appt_id=appointment_id,
+                    released_start_at=row["start_at"],
+                    released_duration_min=int(row["duration_min"]),
+                    released_service=row["service"],
+                )
+            elif row["start_at"] != new_start_str and new_status != "cancelled":
+                matches = notify_waitlist_for_released_slot(
+                    conn,
+                    released_appt_id=appointment_id,
+                    released_start_at=row["start_at"],
+                    released_duration_min=int(row["duration_min"]),
+                    released_service=row["service"],
+                )
+            if matches:
+                result["waitlist_matches"] = matches
+        if matches:
+            hub.publish_event(
+                {
+                    "type": "waitlist_notified",
+                    "appointment_id": appointment_id,
+                    "matches": matches,
+                    "ts": utc_now_iso(),
+                }
+            )
+        return result
 
     @application.delete("/api/appointments/{appointment_id}")
     async def delete_appointment(appointment_id: str) -> dict[str, Any]:
@@ -540,6 +578,102 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             except APIError as exc:
                 if exc.code == "APPOINTMENT_NOT_FOUND" and not _is_valid_resource_id("appointment", appointment_id):
                     raise APIError("INVALID_APPOINTMENT_ID", f"预约单号格式无效: {appointment_id}", 400) from exc
+                raise
+            cancelled["deleted"] = True
+        matches = cancelled.get("waitlist_matches") or []
+        if matches:
+            hub.publish_event(
+                {
+                    "type": "waitlist_notified",
+                    "appointment_id": appointment_id,
+                    "matches": matches,
+                    "ts": utc_now_iso(),
+                }
+            )
+        return cancelled
+
+    @application.get("/api/waitlist")
+    async def get_waitlist(
+        date: Optional[str] = Query(default=None),
+        status: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            items = list_waitlist(conn, desired_date=date, status=status)
+        return {"items": items, "total": len(items)}
+
+    @application.post("/api/waitlist", status_code=201)
+    async def create_waitlist(payload: WaitlistCreateRequest) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            entry = add_to_waitlist(
+                conn,
+                customer_name=payload.customer_name,
+                phone=payload.phone,
+                service=payload.service,
+                desired_date=payload.desired_date,
+                preferred_time=payload.preferred_time,
+                duration_min=payload.duration_min,
+                notes=payload.notes,
+                idempotency_key=payload.idempotency_key,
+            )
+        hub.publish_event({"type": "waitlist_joined", "entry": entry, "ts": utc_now_iso()})
+        return entry
+
+    @application.post("/api/waitlist/{waitlist_id}/promote")
+    async def promote_waitlist(waitlist_id: str, payload: Optional[WaitlistPromoteRequest] = None) -> dict[str, Any]:
+        req = payload or WaitlistPromoteRequest()
+        with db_session(cfg.db_path) as conn:
+            try:
+                res = promote_waitlist_entry(
+                    conn,
+                    waitlist_id=waitlist_id,
+                    start_at=req.start_at,
+                    idempotency_key=req.idempotency_key,
+                )
+            except APIError as exc:
+                if exc.code == "WAITLIST_NOT_FOUND" and not _is_valid_resource_id("waitlist", waitlist_id):
+                    raise APIError("INVALID_WAITLIST_ID", f"候补单号格式无效: {waitlist_id}", 400) from exc
+                raise
+        hub.publish_event(
+            {
+                "type": "waitlist_promoted",
+                "waitlist": res["waitlist"],
+                "appointment_id": res["appointment"]["id"],
+                "ts": utc_now_iso(),
+            }
+        )
+        return res
+
+    @application.post("/api/waitlist/{waitlist_id}/notify")
+    async def notify_waitlist_outbound(waitlist_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT * FROM waitlist WHERE UPPER(id) = UPPER(?)", (waitlist_id.strip(),)).fetchone()
+            if not row:
+                if not _is_valid_resource_id("waitlist", waitlist_id):
+                    raise APIError("INVALID_WAITLIST_ID", f"候补单号格式无效: {waitlist_id}", 400)
+                raise APIError("WAITLIST_NOT_FOUND", f"未找到候补记录 {waitlist_id}", 404)
+            target_phone = str(row["phone"] or "").strip()
+            if not target_phone:
+                raise APIError("MISSING_PHONE", f"候补记录 {row['id']} 未留联系电话，无法发起外呼提醒", 400)
+            time_part = f" {row['preferred_time']}" if row["preferred_time"] else ""
+            msg = (
+                f"您好 {row['customer_name']}，这里是 CallDesk 候补空位通知："
+                f"您在 {row['desired_date']}{time_part} 候补的 {row['service']} 现已释放空档，请及时联系门店确认保留。"
+            )
+        return await dispatch_outbound_call(
+            cfg,
+            to_number=target_phone,
+            purpose="waitlist_slot_open",
+            custom_message=msg,
+        )
+
+    @application.delete("/api/waitlist/{waitlist_id}")
+    async def delete_waitlist(waitlist_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            try:
+                cancelled = cancel_waitlist_entry(conn, waitlist_id=waitlist_id)
+            except APIError as exc:
+                if exc.code == "WAITLIST_NOT_FOUND" and not _is_valid_resource_id("waitlist", waitlist_id):
+                    raise APIError("INVALID_WAITLIST_ID", f"候补单号格式无效: {waitlist_id}", 400) from exc
                 raise
             cancelled["deleted"] = True
             return cancelled

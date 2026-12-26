@@ -15,6 +15,7 @@ from app.config import AppConfig, mask_phone
 from app.db import load_settings, local_now
 from app.models import APIError
 from app.tools import (
+    add_to_waitlist,
     book_appointment,
     cancel_appointment,
     check_availability,
@@ -23,6 +24,7 @@ from app.tools import (
     lookup_appointments,
     lookup_ticket,
     reschedule_appointment,
+    resolve_combo_service,
     resolve_service,
 )
 
@@ -296,17 +298,72 @@ def extract_time_preference(text: str) -> Optional[str]:
     return None
 
 
-def extract_service(text: str, settings: dict[str, Any]) -> Optional[str]:
-    """Match service name or alias from settings."""
+_NEGATED_SERVICE_PREFIXES = ("别约", "不要", "不约", "不想", "排除", "除了", "别选", "不选", "不用", "not ", "no ", "without ", "except ")
+
+
+def _scan_service_mentions(text: str, settings: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (requested_services, negated_services) in order of appearance, deduplicated."""
     lower = text.lower()
+    patterns: list[tuple[str, str]] = []
     for svc in settings.get("services", []):
         name = str(svc["name"])
-        if name.lower() in lower:
-            return name
+        patterns.append((name.lower(), name))
         for alias in svc.get("aliases", []):
-            if str(alias).lower() in lower:
-                return name
-    return None
+            a = str(alias).strip().lower()
+            if a:
+                patterns.append((a, name))
+    # Longest phrases first so specific names win over shorter aliases
+    patterns.sort(key=lambda pair: -len(pair[0]))
+
+    occupied: list[tuple[int, int]] = []
+    hits: list[tuple[int, str, bool]] = []
+    for needle, canon in patterns:
+        start = 0
+        while True:
+            idx = lower.find(needle, start)
+            if idx == -1:
+                break
+            end = idx + len(needle)
+            if any(not (end <= s or idx >= e) for s, e in occupied):
+                start = end
+                continue
+            occupied.append((idx, end))
+            prefix = lower[max(0, idx - 8) : idx]
+            # Check closest clause/negation cue directly preceding the service term
+            neg_window = prefix[-4:] if len(prefix) >= 4 else prefix
+            is_negated = any(cue in prefix for cue in ("not ", "no ", "without ", "except ")) or any(
+                cue in neg_window for cue in ("别约", "不要", "不约", "不想", "排除", "除了", "别选", "不选", "不用")
+            )
+            hits.append((idx, canon, is_negated))
+            start = end
+
+    hits.sort(key=lambda item: item[0])
+    requested: list[str] = []
+    negated: list[str] = []
+    for _, canon, is_neg in hits:
+        target = negated if is_neg else requested
+        if canon not in target:
+            target.append(canon)
+    requested = [s for s in requested if s not in negated]
+    return requested, negated
+
+
+def extract_services(text: str, settings: dict[str, Any]) -> list[str]:
+    """Match all non-negated services/aliases in order of appearance."""
+    requested, _ = _scan_service_mentions(text, settings)
+    return requested
+
+
+def extract_negated_services(text: str, settings: dict[str, Any]) -> list[str]:
+    """Match services explicitly excluded via negation words."""
+    _, negated = _scan_service_mentions(text, settings)
+    return negated
+
+
+def extract_service(text: str, settings: dict[str, Any]) -> Optional[str]:
+    """Match first non-negated service name or alias from settings."""
+    requested = extract_services(text, settings)
+    return requested[0] if requested else None
 
 
 def extract_ids_and_phone(text: str) -> dict[str, Optional[str]]:
@@ -361,6 +418,22 @@ def detect_intent(
     if any(k in text for k in ("取消", "退订", "不去了", "作废")) or "cancel" in lower:
         return "cancel"
 
+    if any(
+        k in text
+        for k in (
+            "候补",
+            "排队",
+            "排个队",
+            "等位",
+            "有空位通知",
+            "有空档通知",
+            "空出来通知",
+            "释放通知",
+            "登记候补",
+        )
+    ) or any(k in lower for k in ("waitlist", "waiting list", "notify me")):
+        return "waitlist"
+
     has_apt_id = bool(re.search(r"(?<![A-Za-z0-9])APT-[A-Z0-9]+", text, re.IGNORECASE))
     # Mid-booking self-correction (e.g. "不对，改到后天" / "换成深度洗护") stays in book until completed
     if current_intent == "book" and not current_completed and not has_apt_id:
@@ -409,7 +482,7 @@ def detect_intent(
     ):
         return "book"
 
-    if current_intent in ("book", "reschedule", "cancel", "lookup_ticket", "lookup_appointment"):
+    if current_intent in ("book", "reschedule", "cancel", "waitlist", "lookup_ticket", "lookup_appointment"):
         return current_intent
 
     return "fallback"
@@ -684,6 +757,7 @@ class DialogueBrain:
                 "cancel",
                 "lookup_ticket",
                 "lookup_appointment",
+                "waitlist",
                 "business_hours",
                 "escalate",
             ):
@@ -694,17 +768,26 @@ class DialogueBrain:
         found_date = extract_date(utterance, work_days=work_days)
         found_time, period_hint = extract_time(utterance)
         time_pref = extract_time_preference(utterance)
-        found_service = extract_service(utterance, settings)
+        found_services = extract_services(utterance, settings)
+        negated_services = extract_negated_services(utterance, settings)
+        found_service = found_services[0] if found_services else None
         ids_phone = extract_ids_and_phone(utterance)
         found_name = extract_name(utterance)
 
+        is_group_or_cond = any(
+            cond in utterance for cond in ("如果", "假如", "要是", "两位", "两个人", "俩人", "两名", "两位师傅")
+        )
         if (
             intent == "fallback"
-            and found_service
+            and (found_service or negated_services)
             and (found_date or found_time)
-            and not any(cond in utterance for cond in ("如果", "假如", "要是", "两位", "两个人", "一起"))
+            and not is_group_or_cond
         ):
             intent = "book"
+
+        found_combo_duration: Optional[int] = None
+        if len(found_services) >= 2 and intent in ("book", "waitlist"):
+            found_service, found_combo_duration = resolve_combo_service(settings, found_services)
 
         # If we specifically asked for customer_name or appointment_id on the prior turn, accept short bare-name answer
         awaiting = cur_state.get("awaiting_slot")
@@ -739,6 +822,8 @@ class DialogueBrain:
                         "营业",
                         "查询",
                         "查一下",
+                        "候补",
+                        "排队",
                     )
                 )
             ):
@@ -778,6 +863,16 @@ class DialogueBrain:
                 slots.pop("date", None)
                 slots.pop("time", None)
                 slots.pop("appointment_id", None)
+                slots.pop("duration_min", None)
+            if intent == "waitlist":
+                if not found_date and not slots.get("date") and cur_state.get("last_conflict_date"):
+                    slots["date"] = cur_state["last_conflict_date"]
+                if not found_time and not slots.get("time") and cur_state.get("last_conflict_time"):
+                    slots["time"] = cur_state["last_conflict_time"]
+                if not found_service and not slots.get("service") and cur_state.get("last_conflict_service"):
+                    slots["service"] = cur_state["last_conflict_service"]
+                if not found_combo_duration and not slots.get("duration_min") and cur_state.get("last_conflict_duration"):
+                    slots["duration_min"] = cur_state["last_conflict_duration"]
 
         if found_date:
             slots["date"] = found_date
@@ -785,6 +880,10 @@ class DialogueBrain:
             slots["time"] = found_time
         if found_service:
             slots["service"] = found_service
+            if found_combo_duration is not None:
+                slots["duration_min"] = found_combo_duration
+            else:
+                slots.pop("duration_min", None)
         if ids_phone["ticket_id"]:
             slots["ticket_id"] = ids_phone["ticket_id"]
         if ids_phone["appointment_id"]:
@@ -966,6 +1065,9 @@ class DialogueBrain:
                     "cancel_confirmed",
                     "已为您取消预约（{appointment_id}），该时段已重新释放。",
                 ).format(appointment_id=cancelled["id"], **cancelled)
+                wl_matches = cancelled.get("waitlist_matches") or []
+                if wl_matches:
+                    reply += f"（后台已将 {len(wl_matches)} 条同档候补标记为待回电通知）"
                 slots.pop("appointment_id", None)
                 cur_state["completed"] = True
             except APIError as exc:
@@ -1059,22 +1161,83 @@ class DialogueBrain:
                         cur_state["awaiting_slot"] = "appointment_id"
                         reply = f"{exc.message}。请提供您的预约单号（如 APT-XXXX）或姓名。"
 
+        elif intent == "waitlist":
+            target_date = slots.get("date") or cur_state.get("last_conflict_date")
+            target_time = slots.get("time") or cur_state.get("last_conflict_time") or ""
+            service_name = slots.get("service") or cur_state.get("last_conflict_service")
+            cust_name = slots.get("customer_name")
+            if not target_date:
+                cur_state["awaiting_slot"] = "date"
+                reply = "好的，请问您想登记哪一天的候补？例如“候补明天下午两点”。"
+            elif not cust_name or _is_generic_name(cust_name):
+                cur_state["awaiting_slot"] = "customer_name"
+                reply = f"好的，可为您登记 {target_date} 的候补队列。请问怎么称呼您？"
+            else:
+                if not service_name:
+                    service_name, _ = resolve_service(settings, None)
+                    slots["service"] = service_name
+                try:
+                    wl = add_to_waitlist(
+                        conn,
+                        customer_name=cust_name,
+                        phone=slots.get("phone", ""),
+                        service=service_name,
+                        desired_date=target_date,
+                        preferred_time=target_time,
+                        duration_min=slots.get("duration_min"),
+                        notes="语音通话自动候补登记",
+                        call_id=call_id,
+                        idempotency_key=f"{call_id}:waitlist:{target_date}:{target_time}:{service_name}:{cust_name}",
+                    )
+                    tool_calls.append(
+                        {
+                            "tool": "add_to_waitlist",
+                            "args": {
+                                "customer_name": cust_name,
+                                "desired_date": target_date,
+                                "preferred_time": target_time,
+                                "service": wl["service"],
+                            },
+                            "result": wl,
+                            "status": "ok",
+                        }
+                    )
+                    time_label = f" {wl['preferred_time']}" if wl.get("preferred_time") else "（任意空闲时段）"
+                    reply = templates.get(
+                        "waitlist_confirmed",
+                        "已为您登记候补（{waitlist_id}），日期 {desired_date}{time_label}，项目 {service}。一旦有空位释放，系统会第一时间提醒门店回电。",
+                    ).format(waitlist_id=wl["id"], time_label=time_label, **wl)
+                    cur_state["waitlist_id"] = wl["id"]
+                    cur_state["completed"] = True
+                except APIError as exc:
+                    tool_calls.append(
+                        {"tool": "add_to_waitlist", "args": {"desired_date": target_date}, "error": exc.message, "status": "error"}
+                    )
+                    cur_state["awaiting_slot"] = "date"
+                    reply = f"候补登记未成功：{exc.message}。请提供今天或之后的日期。"
+
         elif intent == "book":
             target_date = slots.get("date")
             target_time = slots.get("time")
             service_name = slots.get("service")
+            target_duration = slots.get("duration_min")
             cust_name = slots.get("customer_name")
 
-            if not target_date:
+            if negated_services and not found_service and not slots.get("service"):
+                allowed = [s["name"] for s in settings.get("services", []) if s["name"] not in negated_services]
+                cur_state["awaiting_slot"] = "service"
+                allowed_str = "、".join(allowed) if allowed else "暂无其他项目"
+                reply = f"已排除{'、'.join(negated_services)}。目前可选服务有：{allowed_str}，请问您想预约哪一项？"
+            elif not target_date:
                 cur_state["awaiting_slot"] = "date"
                 reply = "好的，请问您想预约哪一天？例如“明天”或“后天”。"
             else:
-                avail = check_availability(conn, target_date, service_name)
+                avail = check_availability(conn, target_date, service_name, duration_min=target_duration)
                 open_count = sum(1 for s in avail["slots"] if s["available"])
                 tool_calls.append(
                     {
                         "tool": "check_availability",
-                        "args": {"date": target_date, "service": avail["service"]},
+                        "args": {"date": target_date, "service": avail["service"], "duration_min": avail["duration_min"]},
                         "result": {
                             "date": avail["date"],
                             "open_count": open_count,
@@ -1085,8 +1248,12 @@ class DialogueBrain:
                 )
                 if open_count == 0:
                     cur_state["awaiting_slot"] = "date"
+                    cur_state["last_conflict_date"] = target_date
+                    cur_state["last_conflict_time"] = target_time or ""
+                    cur_state["last_conflict_service"] = avail["service"]
+                    cur_state["last_conflict_duration"] = avail["duration_min"]
                     slots.pop("date", None)
-                    reply = _format_unavailable_day_hint(avail, target_date)
+                    reply = _format_unavailable_day_hint(avail, target_date) + " 或者回复“登记候补”，有空位时提醒门店联系您。"
                 else:
                     if not target_time and time_pref:
                         picked = _pick_preferred_slot(avail["slots"], time_pref, period_hint)
@@ -1117,6 +1284,7 @@ class DialogueBrain:
                                 phone=slots.get("phone", ""),
                                 service=service_name,
                                 start_at=start_at,
+                                duration_min=target_duration,
                                 idempotency_key=f"{call_id}:book:{start_at}:{service_name}:{cust_name}",
                             )
                             slots["appointment_id"] = appt["id"]
@@ -1127,6 +1295,7 @@ class DialogueBrain:
                                         "customer_name": cust_name,
                                         "service": appt["service"],
                                         "start_at": appt["start_at"],
+                                        "duration_min": appt["duration_min"],
                                     },
                                     "result": appt,
                                     "status": "ok",
@@ -1149,8 +1318,15 @@ class DialogueBrain:
                             if exc.code == "SLOT_CONFLICT":
                                 open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
                                 cur_state["awaiting_slot"] = "time"
+                                cur_state["last_conflict_date"] = target_date
+                                cur_state["last_conflict_time"] = target_time
+                                cur_state["last_conflict_service"] = avail["service"]
+                                cur_state["last_conflict_duration"] = avail["duration_min"]
                                 slots.pop("time", None)
-                                reply = f"抱歉，{start_at} 已被占用。当天临近空闲时段有：{open_str}，您想改约哪个时间？"
+                                reply = (
+                                    f"抱歉，{start_at} 已被占用。当天临近空闲时段有：{open_str}，"
+                                    "您想改约哪个时间，或回复“登记候补”有空位时通知您？"
+                                )
                             else:
                                 cur_state["awaiting_slot"] = "time"
                                 slots.pop("time", None)

@@ -432,6 +432,70 @@ class TestCallDeskAPI(unittest.TestCase):
         finally:
             hub.unsubscribe(sub_q)
 
+    def test_waitlist_rest_lifecycle_privacy_and_combo_availability(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+
+        # Validation: invalid vs missing WL ID
+        bad_id = self.client.delete("/api/waitlist/not-an-id")
+        self.assertEqual(bad_id.status_code, 400)
+        miss_id = self.client.delete("/api/waitlist/WL-9999")
+        self.assertEqual(miss_id.status_code, 404)
+
+        # Create waitlist entry via REST (raw phone must NOT be returned in JSON)
+        created = self.client.post(
+            "/api/waitlist",
+            json={
+                "customer_name": "江月",
+                "phone": "13700004455",
+                "service": "剪发造型",
+                "desired_date": tomorrow,
+                "preferred_time": "10:30",
+                "idempotency_key": "api-wl-001",
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        wl = created.json()
+        self.assertEqual(wl["phone_masked"], "***4455")
+        self.assertNotIn("phone", wl)
+        self.assertNotIn("13700004455", str(wl))
+
+        # Cancelling seeded APT-DEMO02 notifies both WL-DEMO01 and江月 via slot-release hook
+        del_resp = self.client.delete("/api/appointments/APT-DEMO02")
+        self.assertEqual(del_resp.status_code, 200)
+        matches = del_resp.json().get("waitlist_matches", [])
+        match_ids = [m["id"] for m in matches]
+        self.assertIn("WL-DEMO01", match_ids)
+        self.assertIn(wl["id"], match_ids)
+        self.assertNotIn("13700004455", str(del_resp.json()))
+
+        # List reflects 'notified' status with masked phones only
+        wl_list = self.client.get(f"/api/waitlist?date={tomorrow}&status=notified").json()
+        self.assertGreaterEqual(wl_list["total"], 2)
+        self.assertNotIn("13700004455", str(wl_list))
+
+        # Server-side outbound reminder notify uses DB phone safely
+        notify_resp = self.client.post(f"/api/waitlist/{wl['id']}/notify")
+        self.assertEqual(notify_resp.status_code, 200)
+        self.assertEqual(notify_resp.json()["status"], "simulated")
+        self.assertEqual(notify_resp.json()["to_masked"], "***4455")
+
+        # Promote waitlist entry into real appointment (200)
+        promo = self.client.post(f"/api/waitlist/{wl['id']}/promote", json={})
+        self.assertEqual(promo.status_code, 200)
+        self.assertEqual(promo.json()["waitlist"]["status"], "booked")
+        self.assertEqual(promo.json()["appointment"]["start_at"], f"{tomorrow}T10:30")
+
+        # Promoting WL-DEMO01 into the now-taken 10:30 slot fails cleanly with 409 SLOT_CONFLICT
+        promo_conflict = self.client.post("/api/waitlist/WL-DEMO01/promote", json={})
+        self.assertEqual(promo_conflict.status_code, 409)
+        self.assertEqual(promo_conflict.json()["error"]["code"], "SLOT_CONFLICT")
+
+        # Availability supports combo duration_min query param
+        avail_75 = self.client.get(f"/api/availability?date={day_after}&duration_min=75").json()
+        self.assertEqual(avail_75["duration_min"], 75)
+        self.assertTrue(all(s["start_at"].split("T")[1] <= "16:45" for s in avail_75["slots"]))
+
 
 if __name__ == "__main__":
     unittest.main()

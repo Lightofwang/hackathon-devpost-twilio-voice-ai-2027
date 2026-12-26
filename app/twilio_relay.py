@@ -28,6 +28,7 @@ OUTCOME_BY_INTENT = {
     "book": "booked",
     "reschedule": "rescheduled",
     "cancel": "cancelled",
+    "waitlist": "waitlist_joined",
     "lookup_ticket": "ticket_lookup",
     "lookup_appointment": "appointment_lookup",
     "business_hours": "info",

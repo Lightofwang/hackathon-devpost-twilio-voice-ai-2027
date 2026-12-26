@@ -10,14 +10,19 @@ from datetime import date, timedelta
 from app.db import db_session, init_db, save_settings
 from app.models import APIError
 from app.tools import (
+    add_to_waitlist,
     book_appointment,
     cancel_appointment,
+    cancel_waitlist_entry,
     check_availability,
     escalate_to_human,
     get_caller_context,
+    list_waitlist,
     lookup_appointments,
     lookup_ticket,
+    promote_waitlist_entry,
     reschedule_appointment,
+    resolve_combo_service,
 )
 
 
@@ -180,6 +185,97 @@ class TestBusinessTools(unittest.TestCase):
             self.assertEqual(ctx["appointments"][0]["phone_masked"], "***4321")
             self.assertNotIn("phone", ctx["appointments"][0])
             self.assertEqual(len(ctx["tickets"]), 1)
+
+    def test_waitlist_cascade_promote_and_combo_duration(self) -> None:
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # Idempotent waitlist creation masks phone
+            wl1 = add_to_waitlist(
+                conn,
+                customer_name="陈思远",
+                phone="13600008899",
+                service="剪发造型",
+                desired_date=self.tomorrow,
+                preferred_time="15:00",
+                idempotency_key="wl-idem-01",
+            )
+            wl2 = add_to_waitlist(
+                conn,
+                customer_name="陈思远",
+                phone="13600008899",
+                service="剪发造型",
+                desired_date=self.tomorrow,
+                preferred_time="15:00",
+                idempotency_key="wl-idem-01",
+            )
+            self.assertEqual(wl1["id"], wl2["id"])
+            self.assertTrue(wl2.get("idempotent_replay"))
+            self.assertEqual(wl1["phone_masked"], "***8899")
+            self.assertNotIn("phone", wl1)
+
+            # Unrelated waitlist entry on another date stays waiting
+            wl_other = add_to_waitlist(
+                conn,
+                customer_name="他日客",
+                phone="13600007766",
+                service="剪发造型",
+                desired_date=day_after,
+                preferred_time="15:00",
+            )
+
+            # Book 15:00 then cancel -> automatically notifies wl1, leaves wl_other waiting
+            appt = book_appointment(conn, "原约客", "13500001122", "剪发造型", f"{self.tomorrow}T15:00")
+            cancelled = cancel_appointment(conn, appointment_id=appt["id"])
+            matched_ids = [m["id"] for m in cancelled.get("waitlist_matches", [])]
+            self.assertIn(wl1["id"], matched_ids)
+            self.assertNotIn(wl_other["id"], matched_ids)
+            for m in cancelled.get("waitlist_matches", []):
+                self.assertNotIn("phone", m)
+
+            refreshed_other = next(w for w in list_waitlist(conn) if w["id"] == wl_other["id"])
+            self.assertEqual(refreshed_other["status"], "waiting")
+
+            # Seeded WL-DEMO01 is notified when APT-DEMO02 is rescheduled away from tomorrow 10:30
+            moved = reschedule_appointment(
+                conn,
+                appointment_id="APT-DEMO02",
+                new_start_at=f"{day_after}T11:00",
+            )
+            self.assertTrue(any(m["id"] == "WL-DEMO01" for m in moved.get("waitlist_matches", [])))
+
+            # Promote wl1 into real appointment; conflict blocks duplicate slot promotion
+            promoted = promote_waitlist_entry(conn, wl1["id"])
+            self.assertEqual(promoted["waitlist"]["status"], "booked")
+            self.assertEqual(promoted["appointment"]["start_at"], f"{self.tomorrow}T15:00")
+
+            # Cancel wl_other works
+            cw = cancel_waitlist_entry(conn, wl_other["id"])
+            self.assertEqual(cw["status"], "cancelled")
+
+            # Combo dual-service duration chaining enforces full 75-min overlap window
+            combo_name, combo_dur = resolve_combo_service(
+                {
+                    "services": [
+                        {"name": "剪发造型", "aliases": ["剪发"], "duration_min": 30},
+                        {"name": "深度洗护", "aliases": ["洗护"], "duration_min": 45},
+                    ]
+                },
+                ["剪发", "深度洗护"],
+            )
+            self.assertEqual(combo_name, "剪发造型 + 深度洗护")
+            self.assertEqual(combo_dur, 75)
+            combo_appt = book_appointment(
+                conn,
+                "连做客",
+                "13400009900",
+                combo_name,
+                f"{day_after}T14:00",
+                duration_min=combo_dur,
+            )
+            self.assertEqual(combo_appt["duration_min"], 75)
+            with self.assertRaises(APIError) as ctx_overlap:
+                book_appointment(conn, "撞车客", "13400009911", "剪发造型", f"{day_after}T15:00")
+            self.assertEqual(ctx_overlap.exception.code, "SLOT_CONFLICT")
 
 
 if __name__ == "__main__":

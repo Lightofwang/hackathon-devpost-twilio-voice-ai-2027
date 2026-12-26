@@ -64,13 +64,18 @@ def _phones_match(a: Optional[str], b: Optional[str]) -> bool:
 
 
 def resolve_service(settings: dict[str, Any], service_name: Optional[str]) -> tuple[str, int]:
-    """Resolve a service name or alias to (canonical_name, duration_min)."""
+    """Resolve a single or '+'-joined combo service name or alias to (canonical_name, duration_min)."""
     services = settings.get("services") or []
     if not service_name:
         if services:
             first = services[0]
             return str(first["name"]), int(first.get("duration_min", 30))
         return "常规服务", 30
+
+    if "+" in service_name:
+        parts = [p.strip() for p in service_name.split("+") if p.strip()]
+        if len(parts) >= 2:
+            return resolve_combo_service(settings, parts)
 
     needle = service_name.strip().lower()
     for svc in services:
@@ -82,6 +87,24 @@ def resolve_service(settings: dict[str, Any], service_name: Optional[str]) -> tu
             if alias and alias in needle:
                 return name, int(svc.get("duration_min", 30))
     return service_name.strip(), 30
+
+
+def resolve_combo_service(settings: dict[str, Any], service_names: list[str]) -> tuple[str, int]:
+    """Resolve one or more services into a combined label and summed contiguous duration."""
+    deduped: list[str] = []
+    total_duration = 0
+    for raw in service_names:
+        if not raw or not raw.strip():
+            continue
+        canon, dur = resolve_service(settings, raw)
+        if canon not in deduped:
+            deduped.append(canon)
+            total_duration += int(dur)
+    if not deduped:
+        return resolve_service(settings, None)
+    if len(deduped) == 1:
+        return deduped[0], total_duration
+    return " + ".join(deduped), total_duration
 
 
 def _get_idempotent_result(conn: sqlite3.Connection, tool_name: str, key: Optional[str]) -> Optional[dict[str, Any]]:
@@ -225,18 +248,20 @@ def check_availability(
     conn: sqlite3.Connection,
     date_str: str,
     service: Optional[str] = None,
+    duration_min: Optional[int] = None,
     idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Calculate open and busy slots for a given date and optional service."""
+    """Calculate open and busy slots for a given date and optional service/combo duration."""
     cached = _get_idempotent_result(conn, "check_availability", idempotency_key)
     if cached is not None:
         return cached
 
     target_date = normalize_date_str(date_str)
     settings = load_settings(conn)
-    canonical_service, duration_min = resolve_service(settings, service)
+    canonical_service, default_dur = resolve_service(settings, service)
+    effective_dur = int(duration_min) if duration_min else default_dur
 
-    result = _compute_day_availability(conn, target_date, settings, canonical_service, duration_min)
+    result = _compute_day_availability(conn, target_date, settings, canonical_service, effective_dur)
     has_open = any(s.get("available") for s in result["slots"])
     if not has_open:
         search_start = max(target_date, local_now().date())
@@ -244,7 +269,7 @@ def check_availability(
             cand_date = search_start + timedelta(days=offset)
             if cand_date == target_date:
                 continue
-            cand = _compute_day_availability(conn, cand_date, settings, canonical_service, duration_min)
+            cand = _compute_day_availability(conn, cand_date, settings, canonical_service, effective_dur)
             open_times = [s["start_at"].split("T")[1] for s in cand["slots"] if s.get("available")]
             if open_times:
                 result["next_available"] = {
@@ -520,6 +545,241 @@ def _find_target_appointment(
     return candidates[-1]
 
 
+def _row_to_waitlist(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "customer_name": row["customer_name"],
+        "phone_masked": row["phone_masked"],
+        "service": row["service"],
+        "desired_date": row["desired_date"],
+        "preferred_time": row["preferred_time"],
+        "duration_min": int(row["duration_min"]),
+        "status": row["status"],
+        "notified_by_appt_id": row["notified_by_appt_id"],
+        "notes": row["notes"],
+        "call_id": row["call_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def add_to_waitlist(
+    conn: sqlite3.Connection,
+    customer_name: str,
+    phone: str,
+    service: str,
+    desired_date: str,
+    preferred_time: Optional[str] = None,
+    duration_min: Optional[int] = None,
+    notes: str = "",
+    call_id: str = "",
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Register a caller on the slot-release callback waitlist with idempotency."""
+    cached = _get_idempotent_result(conn, "add_to_waitlist", idempotency_key)
+    if cached is not None:
+        return cached
+
+    if not customer_name or not customer_name.strip():
+        raise APIError("INVALID_CUSTOMER", "候补客户姓名不能为空", 400)
+
+    target_date = normalize_date_str(desired_date)
+    if target_date < local_now().date():
+        raise APIError("OUTSIDE_LEAD_TIME", "不能登记过去日期的候补", 400)
+
+    pref_clean = ""
+    if preferred_time and preferred_time.strip():
+        parsed_t = _parse_hhmm(preferred_time)
+        pref_clean = f"{parsed_t.hour:02d}:{parsed_t.minute:02d}"
+
+    settings = load_settings(conn)
+    canonical_service, default_dur = resolve_service(settings, service)
+    actual_dur = int(duration_min) if duration_min else default_dur
+
+    waitlist_id = generate_id("WL")
+    now_iso = utc_now_iso()
+    masked = mask_phone(phone)
+    conn.execute(
+        """
+        INSERT INTO waitlist (
+            id, customer_name, phone, phone_masked, service, desired_date,
+            preferred_time, duration_min, status, notified_by_appt_id, notes, call_id,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?, ?)
+        """,
+        (
+            waitlist_id,
+            customer_name.strip(),
+            (phone or "").strip(),
+            masked,
+            canonical_service,
+            target_date.isoformat(),
+            pref_clean,
+            actual_dur,
+            (notes or "").strip(),
+            (call_id or "").strip(),
+            now_iso,
+            now_iso,
+        ),
+    )
+    row = conn.execute("SELECT * FROM waitlist WHERE id = ?", (waitlist_id,)).fetchone()
+    result = _row_to_waitlist(row)
+    _save_idempotent_result(conn, "add_to_waitlist", idempotency_key, result)
+    return result
+
+
+def list_waitlist(
+    conn: sqlite3.Connection,
+    desired_date: Optional[str] = None,
+    status: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if desired_date and desired_date.strip():
+        where.append("desired_date = ?")
+        params.append(desired_date.strip()[:10])
+    if status and status.strip():
+        where.append("status = ?")
+        params.append(status.strip())
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    rows = conn.execute(
+        f"SELECT * FROM waitlist {clause} ORDER BY desired_date ASC, preferred_time ASC, created_at ASC",
+        params,
+    ).fetchall()
+    return [_row_to_waitlist(r) for r in rows]
+
+
+def _services_compatible(waitlist_service: str, released_service: str) -> bool:
+    wl = (waitlist_service or "").strip().lower()
+    rel = (released_service or "").strip().lower()
+    if not wl or wl == rel:
+        return True
+    rel_parts = {p.strip() for p in rel.split("+") if p.strip()}
+    wl_parts = {p.strip() for p in wl.split("+") if p.strip()}
+    return bool(wl_parts & rel_parts)
+
+
+def notify_waitlist_for_released_slot(
+    conn: sqlite3.Connection,
+    released_appt_id: str,
+    released_start_at: str,
+    released_duration_min: int,
+    released_service: str,
+) -> list[dict[str, Any]]:
+    """Find matching waiting entries whose desired slot just opened and mark them 'notified'."""
+    rel_dt = normalize_start_at(released_start_at)
+    rel_end = rel_dt + timedelta(minutes=int(released_duration_min))
+    day_str = rel_dt.date().isoformat()
+    remaining_intervals = _fetch_day_appointments(conn, day_str, exclude_id=released_appt_id)
+
+    waiting_rows = conn.execute(
+        "SELECT * FROM waitlist WHERE desired_date = ? AND status = 'waiting' ORDER BY created_at ASC",
+        (day_str,),
+    ).fetchall()
+    if not waiting_rows:
+        return []
+
+    settings = load_settings(conn)
+    open_t = _parse_hhmm(settings.get("open_time", "09:00"))
+    close_t = _parse_hhmm(settings.get("close_time", "18:00"))
+    day_open = datetime.combine(rel_dt.date(), open_t)
+    day_close = datetime.combine(rel_dt.date(), close_t)
+
+    matches: list[dict[str, Any]] = []
+    now_iso = utc_now_iso()
+    for row in waiting_rows:
+        wl_dur = int(row["duration_min"])
+        pref_time = str(row["preferred_time"] or "").strip()
+        if pref_time:
+            pref_dt = normalize_start_at(f"{day_str}T{pref_time}")
+            pref_end = pref_dt + timedelta(minutes=wl_dur)
+            overlaps_released = pref_dt < rel_end and rel_dt < pref_end
+            if not overlaps_released:
+                continue
+            if pref_dt < day_open or pref_end > day_close:
+                continue
+            if _has_conflict(remaining_intervals, pref_dt, wl_dur) is not None:
+                continue
+        else:
+            # Flexible time request: require compatible service and enough room in the released window
+            if not _services_compatible(row["service"], released_service):
+                continue
+            if wl_dur > int(released_duration_min):
+                continue
+            if _has_conflict(remaining_intervals, rel_dt, wl_dur) is not None:
+                continue
+
+        conn.execute(
+            "UPDATE waitlist SET status = 'notified', notified_by_appt_id = ?, updated_at = ? WHERE id = ?",
+            (released_appt_id, now_iso, row["id"]),
+        )
+        updated = conn.execute("SELECT * FROM waitlist WHERE id = ?", (row["id"],)).fetchone()
+        matches.append(_row_to_waitlist(updated))
+    return matches
+
+
+def promote_waitlist_entry(
+    conn: sqlite3.Connection,
+    waitlist_id: str,
+    start_at: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Convert a waiting/notified waitlist entry into a real booked appointment."""
+    cached = _get_idempotent_result(conn, "promote_waitlist_entry", idempotency_key)
+    if cached is not None:
+        return cached
+
+    row = conn.execute("SELECT * FROM waitlist WHERE UPPER(id) = UPPER(?)", (waitlist_id.strip(),)).fetchone()
+    if not row:
+        raise APIError("WAITLIST_NOT_FOUND", f"未找到候补记录 {waitlist_id}", 404)
+    if row["status"] == "cancelled":
+        raise APIError("WAITLIST_CANCELLED", f"候补记录 {row['id']} 已取消，无法转预约", 409)
+    if row["status"] == "booked":
+        raise APIError("WAITLIST_ALREADY_BOOKED", f"候补记录 {row['id']} 已转为正式预约", 409)
+
+    chosen_start = (start_at or "").strip()
+    if not chosen_start:
+        pref = str(row["preferred_time"] or "").strip()
+        if pref:
+            chosen_start = f"{row['desired_date']}T{pref}"
+        else:
+            avail = check_availability(conn, row["desired_date"], row["service"], duration_min=int(row["duration_min"]))
+            first_open = next((s["start_at"] for s in avail["slots"] if s.get("available")), None)
+            if not first_open:
+                raise APIError("SLOT_CONFLICT", f"{row['desired_date']} 暂无可容纳候补的空档", 409)
+            chosen_start = first_open
+
+    appt = book_appointment(
+        conn,
+        customer_name=row["customer_name"],
+        phone=row["phone"],
+        service=row["service"],
+        start_at=chosen_start,
+        duration_min=int(row["duration_min"]),
+        notes=f"由候补 {row['id']} 转正" + (f" · {row['notes']}" if row["notes"] else ""),
+        idempotency_key=f"{idempotency_key}:book" if idempotency_key else None,
+    )
+    now_iso = utc_now_iso()
+    conn.execute(
+        "UPDATE waitlist SET status = 'booked', updated_at = ? WHERE id = ?",
+        (now_iso, row["id"]),
+    )
+    updated_wl = conn.execute("SELECT * FROM waitlist WHERE id = ?", (row["id"],)).fetchone()
+    result = {"waitlist": _row_to_waitlist(updated_wl), "appointment": appt}
+    _save_idempotent_result(conn, "promote_waitlist_entry", idempotency_key, result)
+    return result
+
+
+def cancel_waitlist_entry(conn: sqlite3.Connection, waitlist_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM waitlist WHERE UPPER(id) = UPPER(?)", (waitlist_id.strip(),)).fetchone()
+    if not row:
+        raise APIError("WAITLIST_NOT_FOUND", f"未找到候补记录 {waitlist_id}", 404)
+    now_iso = utc_now_iso()
+    conn.execute("UPDATE waitlist SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_iso, row["id"]))
+    updated = conn.execute("SELECT * FROM waitlist WHERE id = ?", (row["id"],)).fetchone()
+    return _row_to_waitlist(updated)
+
+
 def reschedule_appointment(
     conn: sqlite3.Connection,
     new_start_at: str,
@@ -586,6 +846,10 @@ def reschedule_appointment(
             409,
         )
 
+    old_start_at = row["start_at"]
+    old_duration = int(row["duration_min"])
+    old_service = row["service"]
+
     now_iso = utc_now_iso()
     normalized = new_dt.strftime("%Y-%m-%dT%H:%M")
     conn.execute(
@@ -598,6 +862,10 @@ def reschedule_appointment(
     )
     updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
     result = _row_to_appointment(updated)
+    if old_start_at != normalized:
+        matches = notify_waitlist_for_released_slot(conn, row["id"], old_start_at, old_duration, old_service)
+        if matches:
+            result["waitlist_matches"] = matches
     _save_idempotent_result(conn, "reschedule_appointment", idempotency_key, result)
     return result
 
@@ -612,7 +880,7 @@ def cancel_appointment(
     disambiguate: bool = False,
     idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Cancel an appointment, freeing its slot for future bookings."""
+    """Cancel an appointment, freeing its slot and notifying compatible waitlist entries."""
     cached = _get_idempotent_result(conn, "cancel_appointment", idempotency_key)
     if cached is not None:
         return cached
@@ -633,6 +901,15 @@ def cancel_appointment(
     )
     updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
     result = _row_to_appointment(updated)
+    matches = notify_waitlist_for_released_slot(
+        conn,
+        released_appt_id=row["id"],
+        released_start_at=row["start_at"],
+        released_duration_min=int(row["duration_min"]),
+        released_service=row["service"],
+    )
+    if matches:
+        result["waitlist_matches"] = matches
     _save_idempotent_result(conn, "cancel_appointment", idempotency_key, result)
     return result
 

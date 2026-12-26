@@ -58,6 +58,22 @@ class AppointmentPatchRequest(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=300)
 
 
+class WaitlistCreateRequest(BaseModel):
+    customer_name: str = Field(..., min_length=1, max_length=80)
+    phone: str = Field(default="", max_length=32)
+    service: str = Field(..., min_length=1, max_length=120)
+    desired_date: str = Field(..., min_length=10, max_length=10)
+    preferred_time: Optional[str] = Field(default="", max_length=8)
+    duration_min: Optional[int] = Field(default=None, ge=5, le=480)
+    notes: str = Field(default="", max_length=300)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+
+class WaitlistPromoteRequest(BaseModel):
+    start_at: Optional[str] = Field(default=None, min_length=10, max_length=32)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+
 class ServiceItem(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     aliases: list[str] = Field(default_factory=list)
