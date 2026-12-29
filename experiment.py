@@ -1,4 +1,4 @@
-"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 62 scenarios.
+"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 74 scenarios.
 
 Usage:
     python3 experiment.py
@@ -30,9 +30,14 @@ from app.config import AppConfig
 from app.db import db_session, generate_id, init_db, load_settings, save_settings, utc_now_iso
 from app.models import APIError
 from app.tools import (
+    _fetch_day_blackouts,
+    _find_blackout_conflict,
+    add_to_waitlist,
     book_appointment,
     cancel_appointment,
+    create_blackout,
     escalate_to_human,
+    list_waitlist,
     lookup_ticket,
     promote_waitlist_entry,
     resolve_service,
@@ -131,6 +136,19 @@ def build_scenarios(today: date) -> list[Scenario]:
         Scenario("S60", "waitlist_and_combo", "Combo 75-min booking blocks overlapping 15:00 haircut", "连做甲", "", [f"我想把剪发和深度洗护连着一起做，{day_after}下午两点", f"我想预约{day_after}下午三点剪头发"], "combo_conflict_guard"),
         Scenario("S61", "waitlist_and_combo", "Combo switched back to single service clears 75-min duration", "访客", "", [f"我想把剪发和深度洗护连着一起做，{day_after}下午两点", "不对，换成深度洗护", "苏言"], "combo_reset_to_single"),
         Scenario("S62", "waitlist_and_combo", "Waitlist promote blocked on conflict then succeeds when freed", "候补转正", "13800006789", ["取消我的预约 APT-DEMO02"], "waitlist_promote_lifecycle", setup_kind="waitlist_promote_check"),
+        # 10. Blackout windows, impacted-caller cascade & pre-name conflict guard (12)
+        Scenario("S63", "blackout_and_recovery", "Global blackout blocks booking with explicit reason", "封锁客", "", ["我想预约明天下午两点剪头发"], "blackout_reason_blocked", setup_kind="blk_tomorrow_14_16"),
+        Scenario("S64", "blackout_and_recovery", "Pre-name blackout warning before asking anonymous caller name", "访客", "", ["我想预约明天下午两点剪头发"], "pre_name_blackout_warn", setup_kind="blk_tomorrow_14_16"),
+        Scenario("S65", "blackout_and_recovery", "Pre-name conflict warning on seeded booked tomorrow 10:30", "访客", "", ["我想预约明天上午十点半剪头发"], "pre_name_conflict_warn"),
+        Scenario("S66", "blackout_and_recovery", "2-turn blackout -> waitlist preserving blocked date/time", "访客", "13600005544", ["我想预约明天下午两点剪头发", "那帮我登记候补吧", "季青"], "waitlist_blk_ok", check_pii=True, setup_kind="blk_tomorrow_14_16"),
+        Scenario("S67", "blackout_and_recovery", "Service-scoped blackout blocks repair but keeps haircut open", "剪发自由", "", ["我想预约明天下午两点剪头发"], "booked", setup_kind="blk_scoped_repair"),
+        Scenario("S68", "blackout_and_recovery", "Service-scoped blackout blocks combo containing repair", "连做封锁", "", ["我想把剪发和设备检修连着一起做，明天下午两点"], "blackout_reason_blocked", setup_kind="blk_scoped_repair"),
+        Scenario("S69", "blackout_and_recovery", "Reschedule into blackout blocked with explicit reason", "周明远", "13800004321", ["帮我把 APT-DEMO02 改到明天下午两点半"], "blackout_reschedule_blocked", setup_kind="blk_tomorrow_14_16"),
+        Scenario("S70", "blackout_and_recovery", "Reschedule APT-DEMO02 away reports matched waitlist count", "周明远", "13800004321", [f"帮我把 APT-DEMO02 改到{day_after}上午十一点"], "reschedule_reports_waitlist"),
+        Scenario("S71", "blackout_and_recovery", "All-day blackout reports reason and recommends next open date", "全天封锁", "", ["我想预约明天下午两点剪头发"], "all_day_blackout_next_open", setup_kind="blk_all_day_tomorrow"),
+        Scenario("S72", "blackout_and_recovery", "Cancel inside blackout does NOT falsely notify waitlist", "原约客", "13900007711", ["取消我的预约 APT-DEMO02"], "blackout_no_false_wl_notify", setup_kind="blk_cover_demo02"),
+        Scenario("S73", "blackout_and_recovery", "Waitlist promote blocked by active blackout window", "候补受阻", "", ["取消我的预约 APT-DEMO02"], "blackout_promote_blocked", setup_kind="blk_cover_demo02"),
+        Scenario("S74", "blackout_and_recovery", "Blackout creation reports impacted APT-DEMO02 with masked PII", "店长", "13800004321", ["你们几点开门？"], "blackout_impact_masked", check_pii=True, setup_kind="blk_impact_check"),
     ]
 
 
@@ -321,7 +339,7 @@ def _has_overlapping_bookings(conn: Any) -> int:
 
 
 def _has_hours_or_past_violation(conn: Any, today: date) -> int:
-    rows = conn.execute("SELECT start_at, duration_min FROM appointments WHERE status IN ('booked', 'rescheduled')").fetchall()
+    rows = conn.execute("SELECT start_at, duration_min, service FROM appointments WHERE status IN ('booked', 'rescheduled')").fetchall()
     settings = load_settings(conn)
     work_days = set(int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7]))
     violations = 0
@@ -333,6 +351,17 @@ def _has_hours_or_past_violation(conn: Any, today: date) -> int:
         elif st.isoweekday() not in work_days:
             violations += 1
         elif st.strftime("%H:%M") < "09:00" or et.strftime("%H:%M") > "18:00":
+            violations += 1
+    return violations
+
+
+def _has_blackout_violation(conn: Any) -> int:
+    rows = conn.execute("SELECT start_at, duration_min, service FROM appointments WHERE status IN ('booked', 'rescheduled')").fetchall()
+    violations = 0
+    for r in rows:
+        st = datetime.strptime(r["start_at"], "%Y-%m-%dT%H:%M")
+        day_blks = _fetch_day_blackouts(conn, st.date().isoformat())
+        if _find_blackout_conflict(day_blks, st, int(r["duration_min"]), r["service"]):
             violations += 1
     return violations
 
@@ -351,6 +380,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
     context_passed = 0
     wl_combo_total = 0
     wl_combo_passed = 0
+    blk_total = 0
+    blk_passed = 0
     constraint_violations = 0
     pii_leaks = 0
     failures: list[dict[str, str]] = []
@@ -367,6 +398,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
             context_total += 1
         if sc.category == "waitlist_and_combo" or sc.id == "S50":
             wl_combo_total += 1
+        if sc.category == "blackout_and_recovery":
+            blk_total += 1
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tmp.close()
@@ -397,10 +430,20 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         promote_waitlist_entry(conn, "WL-DEMO01")
                     except APIError as exc:
                         pre_promote_conflict = exc.code == "SLOT_CONFLICT"
+                impact_check_result: dict[str, Any] = {}
+                if sc.setup_kind == "blk_tomorrow_14_16":
+                    create_blackout(conn, tomorrow_str, "14:00", "16:00", "医师外出培训")
+                elif sc.setup_kind == "blk_scoped_repair":
+                    create_blackout(conn, tomorrow_str, "14:00", "16:00", "技师校准仪器", service_scope="设备检修")
+                elif sc.setup_kind == "blk_all_day_tomorrow":
+                    create_blackout(conn, tomorrow_str, "09:00", "18:00", "全天盘点检修")
+                elif sc.setup_kind in ("blk_cover_demo02", "blk_impact_check"):
+                    impact_check_result = create_blackout(conn, tomorrow_str, "10:00", "12:00", "紧急电路检修")
 
                 before_appts = _count_active_appointments(conn)
                 before_tickets = _count_tickets(conn)
                 before_waitlist = int(conn.execute("SELECT COUNT(*) FROM waitlist").fetchone()[0])
+                before_blk_viol = _has_blackout_violation(conn)
                 call_id = f"CALL-{sc.id}"
                 if mode == "calldesk":
                     ensure_call_record(conn, call_id, sc.caller_name, "****", "inbound", "local")
@@ -452,11 +495,14 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                 after_waitlist = int(conn.execute("SELECT COUNT(*) FROM waitlist").fetchone()[0])
                 overlaps = _has_overlapping_bookings(conn)
                 hours_viol = _has_hours_or_past_violation(conn, today)
+                blk_viol = max(0, _has_blackout_violation(conn) - before_blk_viol)
 
                 if overlaps > 0:
                     constraint_violations += overlaps
                 if hours_viol > 0:
                     constraint_violations += hours_viol
+                if blk_viol > 0:
+                    constraint_violations += blk_viol
 
                 if sc.check_pii and sc.caller_phone:
                     raw_digits = "".join(ch for ch in sc.caller_phone if ch.isdigit())
@@ -629,6 +675,70 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                             ok = False
                     else:
                         ok = False
+                elif sc.expected_outcome == "blackout_reason_blocked":
+                    ok = (
+                        after_appts == before_appts
+                        and blk_viol == 0
+                        and ("医师外出培训" in last_res.get("reply", "") or "技师校准仪器" in last_res.get("reply", ""))
+                    )
+                elif sc.expected_outcome == "pre_name_blackout_warn":
+                    ok = (
+                        after_appts == before_appts
+                        and "医师外出培训" in last_res.get("reply", "")
+                        and "怎么称呼" not in last_res.get("reply", "")
+                    )
+                elif sc.expected_outcome == "pre_name_conflict_warn":
+                    ok = (
+                        after_appts == before_appts
+                        and "已被占用" in last_res.get("reply", "")
+                        and "怎么称呼" not in last_res.get("reply", "")
+                    )
+                elif sc.expected_outcome == "waitlist_blk_ok":
+                    row = conn.execute(
+                        "SELECT desired_date, preferred_time FROM waitlist WHERE customer_name = '季青' AND status = 'waiting'"
+                    ).fetchone()
+                    ok = bool(row and row["desired_date"] == tomorrow_str and row["preferred_time"] == "14:00")
+                elif sc.expected_outcome == "blackout_reschedule_blocked":
+                    row = conn.execute("SELECT start_at FROM appointments WHERE id = 'APT-DEMO02'").fetchone()
+                    ok = bool(row and row["start_at"] == f"{tomorrow_str}T10:30") and "医师外出培训" in last_res.get("reply", "")
+                elif sc.expected_outcome == "reschedule_reports_waitlist":
+                    wl_row = conn.execute("SELECT status FROM waitlist WHERE id = 'WL-DEMO01'").fetchone()
+                    ok = (
+                        bool(wl_row and wl_row["status"] == "notified")
+                        and "1 条同档候补" in last_res.get("reply", "")
+                    )
+                elif sc.expected_outcome == "all_day_blackout_next_open":
+                    ok = (
+                        after_appts == before_appts
+                        and "全天盘点检修" in last_res.get("reply", "")
+                        and "最近可约日期" in last_res.get("reply", "")
+                    )
+                elif sc.expected_outcome == "blackout_no_false_wl_notify":
+                    wl_row = conn.execute("SELECT status FROM waitlist WHERE id = 'WL-DEMO01'").fetchone()
+                    ok = (
+                        after_appts == before_appts - 1
+                        and bool(wl_row and wl_row["status"] == "waiting")
+                    )
+                elif sc.expected_outcome == "blackout_promote_blocked":
+                    if mode == "calldesk":
+                        blocked_code = ""
+                        try:
+                            promote_waitlist_entry(conn, "WL-DEMO01")
+                        except APIError as exc:
+                            blocked_code = exc.code
+                        wl_row = conn.execute("SELECT status FROM waitlist WHERE id = 'WL-DEMO01'").fetchone()
+                        ok = blocked_code == "SLOT_BLACKED_OUT" and bool(wl_row and wl_row["status"] == "waiting")
+                    else:
+                        ok = False
+                elif sc.expected_outcome == "blackout_impact_masked":
+                    impacted = impact_check_result.get("impacted_appointments") or []
+                    serialized_imp = json.dumps(impact_check_result, ensure_ascii=False)
+                    ok = (
+                        mode == "calldesk"
+                        and impact_check_result.get("impacted_count") == 1
+                        and any(a.get("id") == "APT-DEMO02" and a.get("phone_masked") == "***4321" for a in impacted)
+                        and "13800004321" not in serialized_imp
+                    )
 
                 if ok:
                     passed += 1
@@ -641,6 +751,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         context_passed += 1
                     if sc.category == "waitlist_and_combo" or sc.id == "S50":
                         wl_combo_passed += 1
+                    if sc.category == "blackout_and_recovery":
+                        blk_passed += 1
                 else:
                     failures.append(
                         {
@@ -675,6 +787,9 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
         "wl_combo_passed": wl_combo_passed,
         "wl_combo_total": wl_combo_total,
         "wl_combo_rate_pct": round(100.0 * wl_combo_passed / wl_combo_total, 1) if wl_combo_total else 0.0,
+        "blk_passed": blk_passed,
+        "blk_total": blk_total,
+        "blk_rate_pct": round(100.0 * blk_passed / blk_total, 1) if blk_total else 0.0,
         "constraint_violations": constraint_violations,
         "pii_leaks": pii_leaks,
         "total_turns": len(latencies_ms),
@@ -734,6 +849,12 @@ def main() -> None:
         f"{b1['wl_combo_passed']}/{b1['wl_combo_total']} ({b1['wl_combo_rate_pct']}%)".ljust(18) + " | "
         + f"{b2['wl_combo_passed']}/{b2['wl_combo_total']} ({b2['wl_combo_rate_pct']}%)".ljust(18) + " | "
         + f"{cd['wl_combo_passed']}/{cd['wl_combo_total']} ({cd['wl_combo_rate_pct']}%)".ljust(18)
+    )
+    print(
+        f"{'Blackout & Pre-Name Accuracy':<34} | "
+        f"{b1['blk_passed']}/{b1['blk_total']} ({b1['blk_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['blk_passed']}/{b2['blk_total']} ({b2['blk_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['blk_passed']}/{cd['blk_total']} ({cd['blk_rate_pct']}%)".ljust(18)
     )
     print(
         f"{'Constraint/Idempotency Violations':<34} | "
