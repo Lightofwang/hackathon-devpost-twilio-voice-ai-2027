@@ -21,6 +21,7 @@ from app.models import (
     APIError,
     AppointmentCreateRequest,
     AppointmentPatchRequest,
+    BlackoutCreateRequest,
     InterveneRequest,
     OutboundCallRequest,
     SettingsUpdateRequest,
@@ -31,6 +32,9 @@ from app.models import (
 )
 from app.tools import (
     _fetch_day_appointments,
+    _fetch_day_blackouts,
+    _find_blackout_conflict,
+    _find_impacted_appointment_rows,
     _has_conflict,
     _parse_hhmm,
     _row_to_appointment,
@@ -39,7 +43,10 @@ from app.tools import (
     cancel_appointment,
     cancel_waitlist_entry,
     check_availability,
+    create_blackout,
+    delete_blackout,
     get_caller_context,
+    list_blackouts,
     list_waitlist,
     lookup_ticket,
     normalize_start_at,
@@ -64,6 +71,7 @@ _RESOURCE_ID_PATTERNS: dict[str, re.Pattern[str]] = {
     "appointment": re.compile(r"^APT-[A-Z0-9_-]+$", re.IGNORECASE),
     "ticket": re.compile(r"^TK-[A-Z0-9_-]+$", re.IGNORECASE),
     "waitlist": re.compile(r"^WL-[A-Z0-9_-]+$", re.IGNORECASE),
+    "blackout": re.compile(r"^BLK-[A-Z0-9_-]+$", re.IGNORECASE),
 }
 
 
@@ -513,7 +521,15 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     dt.date(), close_t
                 ):
                     raise APIError("OUTSIDE_BUSINESS_HOURS", "预约时间超出营业时间", 400)
-                intervals = _fetch_day_appointments(conn, dt.date().isoformat(), exclude_id=appointment_id)
+                day_iso = dt.date().isoformat()
+                blk = _find_blackout_conflict(_fetch_day_blackouts(conn, day_iso), dt, new_duration, new_service)
+                if blk:
+                    raise APIError(
+                        "SLOT_BLACKED_OUT",
+                        f"时段 {new_start_str} 暂停接单（原因：{blk['reason']}）",
+                        409,
+                    )
+                intervals = _fetch_day_appointments(conn, day_iso, exclude_id=appointment_id)
                 conflict_id = _has_conflict(intervals, dt, new_duration)
                 if conflict_id:
                     raise APIError("SLOT_CONFLICT", f"时段冲突，已被 {conflict_id} 占用", 409)
@@ -677,6 +693,100 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 raise
             cancelled["deleted"] = True
             return cancelled
+
+    @application.get("/api/blackouts")
+    async def get_blackouts(
+        date: Optional[str] = Query(default=None),
+        from_date: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            items = list_blackouts(conn, block_date=date, from_date=from_date)
+        return {"items": items, "total": len(items)}
+
+    @application.post("/api/blackouts", status_code=201)
+    async def post_blackout(payload: BlackoutCreateRequest) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            blk = create_blackout(
+                conn,
+                block_date=payload.block_date,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                reason=payload.reason,
+                service_scope=payload.service_scope,
+                idempotency_key=payload.idempotency_key,
+            )
+        hub.publish_event({"type": "blackout_created", "blackout": blk, "ts": utc_now_iso()})
+        return blk
+
+    @application.delete("/api/blackouts/{blackout_id}")
+    async def remove_blackout(blackout_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            try:
+                deleted = delete_blackout(conn, blackout_id=blackout_id)
+            except APIError as exc:
+                if exc.code == "BLACKOUT_NOT_FOUND" and not _is_valid_resource_id("blackout", blackout_id):
+                    raise APIError("INVALID_BLACKOUT_ID", f"停接单号格式无效: {blackout_id}", 400) from exc
+                raise
+        hub.publish_event({"type": "blackout_deleted", "blackout_id": deleted["id"], "ts": utc_now_iso()})
+        return deleted
+
+    @application.post("/api/blackouts/{blackout_id}/notify-impacted")
+    async def notify_blackout_impacted(blackout_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute("SELECT * FROM blackouts WHERE UPPER(id) = UPPER(?)", (blackout_id.strip(),)).fetchone()
+            if not row:
+                if not _is_valid_resource_id("blackout", blackout_id):
+                    raise APIError("INVALID_BLACKOUT_ID", f"停接单号格式无效: {blackout_id}", 400)
+                raise APIError("BLACKOUT_NOT_FOUND", f"未找到停接时段 {blackout_id}", 404)
+            impacted_rows = _find_impacted_appointment_rows(
+                conn, row["block_date"], row["start_time"], row["end_time"], row["service_scope"]
+            )
+            targets = [
+                {
+                    "id": r["id"],
+                    "customer_name": r["customer_name"],
+                    "phone": str(r["phone"] or "").strip(),
+                    "service": r["service"],
+                    "start_at": r["start_at"],
+                }
+                for r in impacted_rows
+            ]
+            reason = row["reason"]
+            blk_id = row["id"]
+
+        calls: list[dict[str, Any]] = []
+        skipped_no_phone = 0
+        for t in targets:
+            if not t["phone"]:
+                skipped_no_phone += 1
+                continue
+            msg = (
+                f"您好 {t['customer_name']}，这里是 CallDesk 门店停接改期通知："
+                f"您预约在 {t['start_at']} 的 {t['service']}（单号 {t['id']}）因「{reason}」需调整时间，请回拨门店改期。"
+            )
+            out = await dispatch_outbound_call(
+                cfg,
+                to_number=t["phone"],
+                purpose="blackout_reschedule_notice",
+                appointment_id=t["id"],
+                custom_message=msg,
+            )
+            calls.append(
+                {
+                    "appointment_id": t["id"],
+                    "call_id": out["call_id"],
+                    "status": out["status"],
+                    "to_masked": out["to_masked"],
+                }
+            )
+        return {
+            "blackout_id": blk_id,
+            "reason": reason,
+            "impacted_count": len(targets),
+            "notified_count": len(calls),
+            "skipped_no_phone": skipped_no_phone,
+            "calls": calls,
+        }
 
     @application.get("/api/tickets")
     async def list_tickets() -> dict[str, Any]:

@@ -23,6 +23,7 @@ from app.tools import (
     get_caller_context,
     lookup_appointments,
     lookup_ticket,
+    probe_slot_status,
     reschedule_appointment,
     resolve_combo_service,
     resolve_service,
@@ -1138,6 +1139,9 @@ class DialogueBrain:
                         "reschedule_confirmed",
                         "已将您的预约（{appointment_id}）改期至 {start_at}。",
                     ).format(appointment_id=updated["id"], **updated)
+                    wl_matches = updated.get("waitlist_matches") or []
+                    if wl_matches:
+                        reply += f"（后台已将 {len(wl_matches)} 条同档候补标记为待回电通知）"
                     cur_state["completed"] = True
                 except APIError as exc:
                     tool_calls.append(
@@ -1148,7 +1152,7 @@ class DialogueBrain:
                             "status": "error",
                         }
                     )
-                    if exc.code == "SLOT_CONFLICT":
+                    if exc.code in ("SLOT_CONFLICT", "SLOT_BLACKED_OUT"):
                         avail = check_availability(conn, target_date, slots.get("service"))
                         open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
                         cur_state["awaiting_slot"] = "time"
@@ -1253,7 +1257,17 @@ class DialogueBrain:
                     cur_state["last_conflict_service"] = avail["service"]
                     cur_state["last_conflict_duration"] = avail["duration_min"]
                     slots.pop("date", None)
-                    reply = _format_unavailable_day_hint(avail, target_date) + " 或者回复“登记候补”，有空位时提醒门店联系您。"
+                    blks = avail.get("blackouts") or []
+                    blk_hint = ""
+                    if blks and not avail.get("closed"):
+                        reasons = "、".join(dict.fromkeys(b["reason"] for b in blks if b.get("reason")))
+                        if reasons:
+                            blk_hint = f"（停接原因：{reasons}）"
+                    reply = (
+                        _format_unavailable_day_hint(avail, target_date)
+                        + blk_hint
+                        + " 或者回复“登记候补”，有空位时提醒门店联系您。"
+                    )
                 else:
                     if not target_time and time_pref:
                         picked = _pick_preferred_slot(avail["slots"], time_pref, period_hint)
@@ -1270,8 +1284,35 @@ class DialogueBrain:
                         cur_state["awaiting_slot"] = "time"
                         reply = f"{target_date}（{avail['service']}）可用时段有：{open_str}。请问您希望预约几点？"
                     elif not cust_name or _is_generic_name(cust_name):
-                        cur_state["awaiting_slot"] = "customer_name"
-                        reply = f"好的，{target_date} {target_time} 有空档。请问怎么称呼您？"
+                        probe = probe_slot_status(
+                            conn,
+                            start_at=f"{target_date}T{target_time}",
+                            service=service_name,
+                            duration_min=target_duration,
+                        )
+                        if not probe["available"]:
+                            open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
+                            cur_state["awaiting_slot"] = "time"
+                            slots.pop("time", None)
+                            if probe["code"] in ("SLOT_CONFLICT", "SLOT_BLACKED_OUT"):
+                                cur_state["last_conflict_date"] = target_date
+                                cur_state["last_conflict_time"] = target_time
+                                cur_state["last_conflict_service"] = avail["service"]
+                                cur_state["last_conflict_duration"] = avail["duration_min"]
+                                lead_label = (
+                                    f"暂停接单（原因：{probe['blackout_reason']}）"
+                                    if probe["code"] == "SLOT_BLACKED_OUT"
+                                    else "已被占用"
+                                )
+                                reply = (
+                                    f"抱歉，{target_date}T{target_time} {lead_label}。当天临近空闲时段有：{open_str}，"
+                                    "您想改约哪个时间，或回复“登记候补”有空位时通知您？"
+                                )
+                            else:
+                                reply = f"抱歉，{probe['message']}。当天可用时段有：{open_str}，请重新选择。"
+                        else:
+                            cur_state["awaiting_slot"] = "customer_name"
+                            reply = f"好的，{target_date} {target_time} 有空档。请问怎么称呼您？"
                     else:
                         if not service_name:
                             service_name, _ = resolve_service(settings, None)
@@ -1315,7 +1356,7 @@ class DialogueBrain:
                                     "status": "error",
                                 }
                             )
-                            if exc.code == "SLOT_CONFLICT":
+                            if exc.code in ("SLOT_CONFLICT", "SLOT_BLACKED_OUT"):
                                 open_str = _format_open_slots(avail["slots"], period_hint, target_time=target_time)
                                 cur_state["awaiting_slot"] = "time"
                                 cur_state["last_conflict_date"] = target_date
@@ -1323,8 +1364,9 @@ class DialogueBrain:
                                 cur_state["last_conflict_service"] = avail["service"]
                                 cur_state["last_conflict_duration"] = avail["duration_min"]
                                 slots.pop("time", None)
+                                reason_text = exc.message if exc.code == "SLOT_BLACKED_OUT" else f"抱歉，{start_at} 已被占用"
                                 reply = (
-                                    f"抱歉，{start_at} 已被占用。当天临近空闲时段有：{open_str}，"
+                                    f"{reason_text}。当天临近空闲时段有：{open_str}，"
                                     "您想改约哪个时间，或回复“登记候补”有空位时通知您？"
                                 )
                             else:

@@ -496,6 +496,87 @@ class TestCallDeskAPI(unittest.TestCase):
         self.assertEqual(avail_75["duration_min"], 75)
         self.assertTrue(all(s["start_at"].split("T")[1] <= "16:45" for s in avail_75["slots"]))
 
+    def test_blackout_rest_lifecycle_patch_guard_and_notify_impacted(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+
+        # Invalid vs missing blackout ID
+        self.assertEqual(self.client.delete("/api/blackouts/bad-id").status_code, 400)
+        self.assertEqual(self.client.delete("/api/blackouts/BLK-9999").status_code, 404)
+        self.assertEqual(self.client.post("/api/blackouts/bad-id/notify-impacted").status_code, 400)
+        self.assertEqual(self.client.post("/api/blackouts/BLK-9999/notify-impacted").status_code, 404)
+
+        # Create blackout overlapping seeded APT-DEMO02 (tomorrow 10:30 深度洗护, phone 13800004321)
+        created = self.client.post(
+            "/api/blackouts",
+            json={
+                "block_date": tomorrow,
+                "start_time": "10:00",
+                "end_time": "12:00",
+                "reason": "紧急电路检修",
+                "service_scope": "",
+                "idempotency_key": "api-blk-001",
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        blk = created.json()
+        self.assertEqual(blk["impacted_count"], 1)
+        self.assertEqual(blk["impacted_appointments"][0]["id"], "APT-DEMO02")
+        self.assertEqual(blk["impacted_appointments"][0]["phone_masked"], "***4321")
+        self.assertNotIn("13800004321", str(blk))
+
+        # Duplicate exact blackout without idempotency key returns 409
+        dup = self.client.post(
+            "/api/blackouts",
+            json={
+                "block_date": tomorrow,
+                "start_time": "10:00",
+                "end_time": "12:00",
+                "reason": "重复封锁",
+            },
+        )
+        self.assertEqual(dup.status_code, 409)
+        self.assertEqual(dup.json()["error"]["code"], "BLACKOUT_DUPLICATE")
+
+        # List includes live impacted_count
+        listed = self.client.get(f"/api/blackouts?date={tomorrow}").json()
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["items"][0]["impacted_count"], 1)
+
+        # PATCH appointment into blacked-out window fails with 409 SLOT_BLACKED_OUT
+        appt = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "测试改期",
+                "phone": "13600002233",
+                "service": "剪发造型",
+                "start_at": f"{day_after}T15:00",
+            },
+        ).json()
+        patch_blk = self.client.patch(
+            f"/api/appointments/{appt['id']}",
+            json={"start_at": f"{tomorrow}T11:30"},
+        )
+        self.assertEqual(patch_blk.status_code, 409)
+        self.assertEqual(patch_blk.json()["error"]["code"], "SLOT_BLACKED_OUT")
+
+        # Notify impacted callers via server-side DB phone without leaking raw phone
+        notify = self.client.post(f"/api/blackouts/{blk['id']}/notify-impacted")
+        self.assertEqual(notify.status_code, 200)
+        n_data = notify.json()
+        self.assertEqual(n_data["notified_count"], 1)
+        self.assertEqual(n_data["calls"][0]["to_masked"], "***4321")
+        self.assertNotIn("13800004321", str(n_data))
+
+        # Delete blackout restores availability
+        deleted = self.client.delete(f"/api/blackouts/{blk['id']}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertTrue(deleted.json()["deleted"])
+        avail = self.client.get(f"/api/availability?date={tomorrow}&service=剪发造型").json()
+        self.assertTrue(
+            next(s for s in avail["slots"] if s["start_at"] == f"{tomorrow}T11:30")["available"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

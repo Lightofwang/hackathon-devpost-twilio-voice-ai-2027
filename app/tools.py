@@ -167,6 +167,283 @@ def _has_conflict(
     return None
 
 
+def _service_matches_scope(service_name: str, scope: str) -> bool:
+    """Return True if a blackout service_scope applies to the requested single or combo service."""
+    clean_scope = (scope or "").strip().lower()
+    if not clean_scope:
+        return True
+    parts = [p.strip().lower() for p in (service_name or "").split("+") if p.strip()]
+    if not parts:
+        return True
+    return clean_scope in parts or clean_scope == (service_name or "").strip().lower()
+
+
+def _fetch_day_blackouts(conn: sqlite3.Connection, day_str: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, block_date, start_time, end_time, reason, service_scope, created_at
+        FROM blackouts
+        WHERE block_date = ?
+        ORDER BY start_time ASC, created_at ASC
+        """,
+        (day_str,),
+    ).fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        d = normalize_date_str(row["block_date"])
+        s_t = _parse_hhmm(row["start_time"])
+        e_t = _parse_hhmm(row["end_time"])
+        result.append(
+            {
+                "id": row["id"],
+                "block_date": row["block_date"],
+                "start_time": row["start_time"],
+                "end_time": row["end_time"],
+                "start_dt": datetime.combine(d, s_t),
+                "end_dt": datetime.combine(d, e_t),
+                "reason": row["reason"],
+                "service_scope": row["service_scope"],
+                "created_at": row["created_at"],
+            }
+        )
+    return result
+
+
+def _find_blackout_conflict(
+    blackouts: list[dict[str, Any]],
+    start_dt: datetime,
+    duration_min: int,
+    service_name: str,
+) -> Optional[dict[str, Any]]:
+    end_dt = start_dt + timedelta(minutes=duration_min)
+    for blk in blackouts:
+        if not _service_matches_scope(service_name, blk["service_scope"]):
+            continue
+        if start_dt < blk["end_dt"] and blk["start_dt"] < end_dt:
+            return blk
+    return None
+
+
+def _row_to_blackout(row: sqlite3.Row, impacted_count: int = 0) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "block_date": row["block_date"],
+        "start_time": row["start_time"],
+        "end_time": row["end_time"],
+        "reason": row["reason"],
+        "service_scope": row["service_scope"],
+        "impacted_count": impacted_count,
+        "created_at": row["created_at"],
+    }
+
+
+def _find_impacted_appointment_rows(
+    conn: sqlite3.Connection,
+    block_date: str,
+    start_time: str,
+    end_time: str,
+    service_scope: str = "",
+) -> list[sqlite3.Row]:
+    d = normalize_date_str(block_date)
+    blk_start = datetime.combine(d, _parse_hhmm(start_time))
+    blk_end = datetime.combine(d, _parse_hhmm(end_time))
+    rows = conn.execute(
+        """
+        SELECT * FROM appointments
+        WHERE start_at LIKE ? AND status IN ('booked', 'rescheduled')
+        ORDER BY start_at ASC
+        """,
+        (f"{d.isoformat()}%",),
+    ).fetchall()
+    impacted: list[sqlite3.Row] = []
+    for r in rows:
+        if not _service_matches_scope(r["service"], service_scope):
+            continue
+        st = normalize_start_at(r["start_at"])
+        et = st + timedelta(minutes=int(r["duration_min"]))
+        if st < blk_end and blk_start < et:
+            impacted.append(r)
+    return impacted
+
+
+def find_impacted_appointments(
+    conn: sqlite3.Connection,
+    block_date: str,
+    start_time: str,
+    end_time: str,
+    service_scope: str = "",
+) -> list[dict[str, Any]]:
+    """Return privacy-safe (masked phone) active appointments overlapped by a blackout window."""
+    rows = _find_impacted_appointment_rows(conn, block_date, start_time, end_time, service_scope)
+    return [
+        {
+            "id": r["id"],
+            "customer_name": r["customer_name"],
+            "phone_masked": mask_phone(r["phone"]),
+            "has_phone": bool(str(r["phone"] or "").strip()),
+            "service": r["service"],
+            "start_at": r["start_at"],
+            "duration_min": int(r["duration_min"]),
+            "status": r["status"],
+        }
+        for r in rows
+    ]
+
+
+def create_blackout(
+    conn: sqlite3.Connection,
+    block_date: str,
+    start_time: str,
+    end_time: str,
+    reason: str = "临时停接",
+    service_scope: str = "",
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create a temporary shop/service blackout window and report any impacted active bookings."""
+    cached = _get_idempotent_result(conn, "create_blackout", idempotency_key)
+    if cached is not None:
+        return cached
+
+    target_date = normalize_date_str(block_date)
+    if target_date < local_now().date():
+        raise APIError("OUTSIDE_LEAD_TIME", "不能封锁过去的日期", 400)
+
+    s_t = _parse_hhmm(start_time)
+    e_t = _parse_hhmm(end_time)
+    if s_t >= e_t:
+        raise APIError("INVALID_BLACKOUT_WINDOW", "停接开始时间必须早于结束时间", 400)
+
+    start_norm = f"{s_t.hour:02d}:{s_t.minute:02d}"
+    end_norm = f"{e_t.hour:02d}:{e_t.minute:02d}"
+    clean_reason = (reason or "临时停接").strip()
+
+    clean_scope = ""
+    if service_scope and service_scope.strip():
+        settings = load_settings(conn)
+        clean_scope, _ = resolve_service(settings, service_scope.strip())
+
+    dup = conn.execute(
+        """
+        SELECT id FROM blackouts
+        WHERE block_date = ? AND start_time = ? AND end_time = ? AND service_scope = ?
+        """,
+        (target_date.isoformat(), start_norm, end_norm, clean_scope),
+    ).fetchone()
+    if dup:
+        raise APIError("BLACKOUT_DUPLICATE", f"该停接时段已存在（单号 {dup['id']}）", 409)
+
+    blackout_id = generate_id("BLK")
+    now_iso = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO blackouts (id, block_date, start_time, end_time, reason, service_scope, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (blackout_id, target_date.isoformat(), start_norm, end_norm, clean_reason, clean_scope, now_iso),
+    )
+    impacted = find_impacted_appointments(conn, target_date.isoformat(), start_norm, end_norm, clean_scope)
+    row = conn.execute("SELECT * FROM blackouts WHERE id = ?", (blackout_id,)).fetchone()
+    result = _row_to_blackout(row, impacted_count=len(impacted))
+    result["impacted_appointments"] = impacted
+    _save_idempotent_result(conn, "create_blackout", idempotency_key, result)
+    return result
+
+
+def list_blackouts(
+    conn: sqlite3.Connection,
+    block_date: Optional[str] = None,
+    from_date: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """List blackout windows with live impacted appointment counts."""
+    where: list[str] = []
+    params: list[Any] = []
+    if block_date and block_date.strip():
+        where.append("block_date = ?")
+        params.append(block_date.strip()[:10])
+    elif from_date and from_date.strip():
+        where.append("block_date >= ?")
+        params.append(from_date.strip()[:10])
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    rows = conn.execute(
+        f"SELECT * FROM blackouts {clause} ORDER BY block_date ASC, start_time ASC, created_at ASC",
+        params,
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        impacted = _find_impacted_appointment_rows(
+            conn, row["block_date"], row["start_time"], row["end_time"], row["service_scope"]
+        )
+        items.append(_row_to_blackout(row, impacted_count=len(impacted)))
+    return items
+
+
+def delete_blackout(conn: sqlite3.Connection, blackout_id: str) -> dict[str, Any]:
+    """Delete a blackout window so overlapping slots become bookable again."""
+    row = conn.execute("SELECT * FROM blackouts WHERE UPPER(id) = UPPER(?)", (blackout_id.strip(),)).fetchone()
+    if not row:
+        raise APIError("BLACKOUT_NOT_FOUND", f"未找到停接时段 {blackout_id}", 404)
+    conn.execute("DELETE FROM blackouts WHERE id = ?", (row["id"],))
+    res = _row_to_blackout(row, impacted_count=0)
+    res["deleted"] = True
+    return res
+
+
+def probe_slot_status(
+    conn: sqlite3.Connection,
+    start_at: str,
+    service: Optional[str] = None,
+    duration_min: Optional[int] = None,
+) -> dict[str, Any]:
+    """Check whether an exact start_at + service/duration can be booked right now without mutating DB."""
+    settings = load_settings(conn)
+    canonical_service, default_dur = resolve_service(settings, service)
+    actual_duration = int(duration_min) if duration_min else default_dur
+    start_dt = normalize_start_at(start_at)
+    end_dt = start_dt + timedelta(minutes=actual_duration)
+    now_dt = local_now()
+    lead_min = max(0, int(settings.get("lead_time_min", 30)))
+
+    if start_dt.date() < now_dt.date():
+        return {"available": False, "code": "OUTSIDE_LEAD_TIME", "message": "不能预约过去的日期"}
+    if start_dt < now_dt + timedelta(minutes=lead_min):
+        return {"available": False, "code": "OUTSIDE_LEAD_TIME", "message": f"预约需至少提前 {lead_min} 分钟"}
+
+    work_days = [int(d) for d in settings.get("work_days", [1, 2, 3, 4, 5, 6, 7])]
+    if start_dt.isoweekday() not in work_days:
+        return {"available": False, "code": "OUTSIDE_BUSINESS_HOURS", "message": f"{start_dt.date().isoformat()} 非营业日"}
+
+    open_t = _parse_hhmm(settings.get("open_time", "09:00"))
+    close_t = _parse_hhmm(settings.get("close_time", "18:00"))
+    if start_dt < datetime.combine(start_dt.date(), open_t) or end_dt > datetime.combine(start_dt.date(), close_t):
+        return {
+            "available": False,
+            "code": "OUTSIDE_BUSINESS_HOURS",
+            "message": f"所选时段超出营业时间（{settings.get('open_time')} - {settings.get('close_time')}）",
+        }
+
+    day_str = start_dt.date().isoformat()
+    blk = _find_blackout_conflict(_fetch_day_blackouts(conn, day_str), start_dt, actual_duration, canonical_service)
+    if blk:
+        return {
+            "available": False,
+            "code": "SLOT_BLACKED_OUT",
+            "blackout_reason": blk["reason"],
+            "blackout_id": blk["id"],
+            "message": f"时段 {start_dt.strftime('%Y-%m-%dT%H:%M')} 暂停接单（原因：{blk['reason']}）",
+        }
+
+    conflict_id = _has_conflict(_fetch_day_appointments(conn, day_str), start_dt, actual_duration)
+    if conflict_id:
+        return {
+            "available": False,
+            "code": "SLOT_CONFLICT",
+            "conflict_id": conflict_id,
+            "message": f"时段 {start_dt.strftime('%Y-%m-%dT%H:%M')} 已被预约（冲突单号 {conflict_id}）",
+        }
+
+    return {"available": True, "service": canonical_service, "duration_min": actual_duration}
+
+
 def _row_to_appointment(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -210,15 +487,21 @@ def _compute_day_availability(
     now_dt = local_now()
     earliest_allowed = now_dt + timedelta(minutes=lead_min)
     intervals = _fetch_day_appointments(conn, target_date.isoformat())
+    day_blackouts = _fetch_day_blackouts(conn, target_date.isoformat())
 
     slots: list[dict[str, Any]] = []
     cursor = day_start
     while cursor + timedelta(minutes=duration_min) <= day_end:
         conflict_id = _has_conflict(intervals, cursor, duration_min)
-        available = conflict_id is None
+        blk = _find_blackout_conflict(day_blackouts, cursor, duration_min, canonical_service)
+        available = conflict_id is None and blk is None
         reason = None
+        blackout_reason = None
         if conflict_id is not None:
             reason = "booked"
+        elif blk is not None:
+            reason = "blackout"
+            blackout_reason = blk["reason"]
         elif target_date < now_dt.date():
             available = False
             reason = "past_date"
@@ -232,6 +515,8 @@ def _compute_day_availability(
         }
         if reason:
             slot_item["reason"] = reason
+        if blackout_reason:
+            slot_item["blackout_reason"] = blackout_reason
         slots.append(slot_item)
         cursor += timedelta(minutes=step_min)
 
@@ -240,6 +525,16 @@ def _compute_day_availability(
         "service": canonical_service,
         "duration_min": duration_min,
         "slots": slots,
+        "blackouts": [
+            {
+                "id": b["id"],
+                "start_time": b["start_time"],
+                "end_time": b["end_time"],
+                "reason": b["reason"],
+                "service_scope": b["service_scope"],
+            }
+            for b in day_blackouts
+        ],
         "closed": False,
     }
 
@@ -329,6 +624,14 @@ def book_appointment(
         )
 
     day_str = start_dt.date().isoformat()
+    blk = _find_blackout_conflict(_fetch_day_blackouts(conn, day_str), start_dt, actual_duration, canonical_service)
+    if blk:
+        raise APIError(
+            "SLOT_BLACKED_OUT",
+            f"时段 {start_dt.strftime('%Y-%m-%dT%H:%M')} 暂停接单（原因：{blk['reason']}）",
+            409,
+        )
+
     intervals = _fetch_day_appointments(conn, day_str)
     conflict_id = _has_conflict(intervals, start_dt, actual_duration)
     if conflict_id:
@@ -671,6 +974,7 @@ def notify_waitlist_for_released_slot(
     rel_end = rel_dt + timedelta(minutes=int(released_duration_min))
     day_str = rel_dt.date().isoformat()
     remaining_intervals = _fetch_day_appointments(conn, day_str, exclude_id=released_appt_id)
+    day_blackouts = _fetch_day_blackouts(conn, day_str)
 
     waiting_rows = conn.execute(
         "SELECT * FROM waitlist WHERE desired_date = ? AND status = 'waiting' ORDER BY created_at ASC",
@@ -700,6 +1004,8 @@ def notify_waitlist_for_released_slot(
                 continue
             if _has_conflict(remaining_intervals, pref_dt, wl_dur) is not None:
                 continue
+            if _find_blackout_conflict(day_blackouts, pref_dt, wl_dur, row["service"]) is not None:
+                continue
         else:
             # Flexible time request: require compatible service and enough room in the released window
             if not _services_compatible(row["service"], released_service):
@@ -707,6 +1013,8 @@ def notify_waitlist_for_released_slot(
             if wl_dur > int(released_duration_min):
                 continue
             if _has_conflict(remaining_intervals, rel_dt, wl_dur) is not None:
+                continue
+            if _find_blackout_conflict(day_blackouts, rel_dt, wl_dur, row["service"]) is not None:
                 continue
 
         conn.execute(
@@ -837,7 +1145,16 @@ def reschedule_appointment(
             400,
         )
 
-    intervals = _fetch_day_appointments(conn, new_dt.date().isoformat(), exclude_id=row["id"])
+    day_str = new_dt.date().isoformat()
+    blk = _find_blackout_conflict(_fetch_day_blackouts(conn, day_str), new_dt, duration_min, target_service)
+    if blk:
+        raise APIError(
+            "SLOT_BLACKED_OUT",
+            f"改期目标时段 {new_dt.strftime('%Y-%m-%dT%H:%M')} 暂停接单（原因：{blk['reason']}）",
+            409,
+        )
+
+    intervals = _fetch_day_appointments(conn, day_str, exclude_id=row["id"])
     conflict_id = _has_conflict(intervals, new_dt, duration_min)
     if conflict_id:
         raise APIError(

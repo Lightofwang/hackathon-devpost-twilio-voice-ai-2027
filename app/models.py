@@ -74,6 +74,15 @@ class WaitlistPromoteRequest(BaseModel):
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
+class BlackoutCreateRequest(BaseModel):
+    block_date: str = Field(..., min_length=10, max_length=10)
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    end_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    reason: str = Field(default="临时停接", min_length=1, max_length=120)
+    service_scope: str = Field(default="", max_length=120)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+
 class ServiceItem(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     aliases: list[str] = Field(default_factory=list)

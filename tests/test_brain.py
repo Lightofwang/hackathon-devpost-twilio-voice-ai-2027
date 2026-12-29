@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from unittest.mock import patch
 
 from app.brain import DialogueBrain, detect_intent, extract_date, extract_time
+from app.tools import create_blackout
 from app.twilio_relay import sanitize_phone_fields
 from app.config import AppConfig
 from app.db import db_session, init_db
@@ -413,6 +414,69 @@ class TestDialogueBrain(unittest.TestCase):
             self.assertIn("常规咨询", neg_res["reply"])
             count_neg = conn.execute("SELECT COUNT(*) FROM appointments WHERE customer_name = '许诺'").fetchone()[0]
             self.assertEqual(count_neg, 0)
+
+    def test_blackout_reason_pre_name_guard_and_reschedule_waitlist_feedback(self) -> None:
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # 1. Anonymous caller asking for booked tomorrow 10:30 is warned BEFORE being asked for name
+            ensure_call_record(conn, "CALL-PRE01", "访客", "****", "inbound", "local")
+            p1 = self.brain.process_turn(conn, "CALL-PRE01", "我想预约明天上午十点半剪头发", state={}, caller_name="访客", turn_index=1)
+            self.assertFalse(p1["state"]["completed"])
+            self.assertNotEqual(p1["state"]["awaiting_slot"], "customer_name")
+            self.assertIn("已被占用", p1["reply"])
+
+            # 2. Blackout window gives explicit reason pre-name and preserves slot for waitlist follow-up
+            create_blackout(conn, day_after, "14:00", "16:00", "医师外出培训")
+            ensure_call_record(conn, "CALL-BLK01", "访客", "****", "inbound", "local")
+            b1 = self.brain.process_turn(conn, "CALL-BLK01", "我想预约后天下午两点剪头发", state={}, caller_name="访客", turn_index=1)
+            self.assertFalse(b1["state"]["completed"])
+            self.assertIn("医师外出培训", b1["reply"])
+            self.assertIn("登记候补", b1["reply"])
+            self.assertEqual(b1["state"]["last_conflict_date"], day_after)
+            self.assertEqual(b1["state"]["last_conflict_time"], "14:00")
+
+            b2 = self.brain.process_turn(conn, "CALL-BLK01", "那帮我登记候补吧", state=b1["state"], caller_name="访客", turn_index=2)
+            self.assertEqual(b2["state"]["awaiting_slot"], "customer_name")
+            b3 = self.brain.process_turn(conn, "CALL-BLK01", "季青", state=b2["state"], caller_name="访客", turn_index=3)
+            self.assertTrue(b3["state"]["completed"])
+            self.assertEqual(b3["intent"], "waitlist")
+            self.assertIn(day_after, b3["reply"])
+            self.assertIn("14:00", b3["reply"])
+
+            # 3. Reschedule into blackout is blocked with reason; rescheduling away reports waitlist matches
+            ensure_call_record(conn, "CALL-RES01", "周明远", "***4321", "inbound", "local")
+            r_blk = self.brain.process_turn(
+                conn,
+                "CALL-RES01",
+                f"帮我把 APT-DEMO02 改到{day_after}下午两点半",
+                state={},
+                caller_name="周明远",
+                caller_phone="13800004321",
+                turn_index=1,
+            )
+            self.assertFalse(r_blk["state"]["completed"])
+            self.assertIn("医师外出培训", r_blk["reply"])
+
+            r_ok = self.brain.process_turn(
+                conn,
+                "CALL-RES01",
+                f"帮我把 APT-DEMO02 改到{day_after}上午十一点",
+                state=r_blk["state"],
+                caller_name="周明远",
+                caller_phone="13800004321",
+                turn_index=2,
+            )
+            self.assertTrue(r_ok["state"]["completed"])
+            self.assertIn("1 条同档候补", r_ok["reply"])
+
+            # 4. All-day blackout includes explicit blackout reason when recommending next open date
+            day_3 = (date.today() + timedelta(days=3)).isoformat()
+            create_blackout(conn, day_3, "09:00", "18:00", "全天盘点检修")
+            ensure_call_record(conn, "CALL-ALLBLK", "宋泽", "****", "inbound", "local")
+            a1 = self.brain.process_turn(conn, "CALL-ALLBLK", f"我想预约{day_3}下午两点剪头发", state={}, caller_name="宋泽", turn_index=1)
+            self.assertFalse(a1["state"]["completed"])
+            self.assertIn("全天盘点检修", a1["reply"])
+            self.assertIn("最近可约日期", a1["reply"])
 
 
 if __name__ == "__main__":

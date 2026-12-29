@@ -175,6 +175,18 @@ def init_db(db_path: str, seed: bool = True) -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_waitlist_date_status ON waitlist(desired_date, status);
+
+            CREATE TABLE IF NOT EXISTS blackouts (
+                id TEXT PRIMARY KEY,
+                block_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '临时停接',
+                service_scope TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_blackouts_date ON blackouts(block_date);
             """
         )
         if seed:
@@ -288,6 +300,26 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                 45,
                 "示例候补：若 APT-DEMO02 取消将自动标为待通知",
                 now_iso,
+                now_iso,
+            ),
+        )
+
+    existing_blackouts = conn.execute("SELECT COUNT(*) FROM blackouts").fetchone()[0]
+    if existing_blackouts == 0:
+        demo_blk_date = (local_now().date() + timedelta(days=5)).isoformat()
+        conn.execute(
+            """
+            INSERT INTO blackouts (
+                id, block_date, start_time, end_time, reason, service_scope, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "BLK-DEMO01",
+                demo_blk_date,
+                "12:00",
+                "13:00",
+                "午间消毒与设备巡检",
+                "",
                 now_iso,
             ),
         )

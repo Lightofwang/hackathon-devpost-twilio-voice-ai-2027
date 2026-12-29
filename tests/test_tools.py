@@ -15,8 +15,12 @@ from app.tools import (
     cancel_appointment,
     cancel_waitlist_entry,
     check_availability,
+    create_blackout,
+    delete_blackout,
     escalate_to_human,
+    find_impacted_appointments,
     get_caller_context,
+    list_blackouts,
     list_waitlist,
     lookup_appointments,
     lookup_ticket,
@@ -276,6 +280,98 @@ class TestBusinessTools(unittest.TestCase):
             with self.assertRaises(APIError) as ctx_overlap:
                 book_appointment(conn, "撞车客", "13400009911", "剪发造型", f"{day_after}T15:00")
             self.assertEqual(ctx_overlap.exception.code, "SLOT_CONFLICT")
+
+    def test_blackout_windows_service_scope_impacted_and_waitlist_guard(self) -> None:
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        with db_session(self.db_path) as conn:
+            # Past date and reversed time bounds rejected cleanly
+            with self.assertRaises(APIError) as ctx_past:
+                create_blackout(conn, yesterday, "12:00", "13:00", "历史封锁")
+            self.assertEqual(ctx_past.exception.code, "OUTSIDE_LEAD_TIME")
+
+            with self.assertRaises(APIError) as ctx_range:
+                create_blackout(conn, day_after, "15:00", "14:00", "时间倒置")
+            self.assertEqual(ctx_range.exception.code, "INVALID_BLACKOUT_WINDOW")
+
+            # Seeded future blackout BLK-DEMO01 exists
+            seeded = list_blackouts(conn)
+            self.assertTrue(any(b["id"] == "BLK-DEMO01" for b in seeded))
+
+            # Service-scoped blackout for 设备检修 14:00-16:00 on day_after
+            repair_appt = book_appointment(conn, "设备客户", "13900008811", "设备检修", f"{day_after}T14:00")
+            haircut_appt = book_appointment(conn, "剪发客户", "13900008822", "剪发造型", f"{day_after}T15:30")
+            # Waitlist matching the soon-to-be blacked-out slot must NOT be falsely notified on cancel
+            wl = add_to_waitlist(
+                conn, "候补甲", "13900008833", "设备检修", day_after, preferred_time="14:00"
+            )
+
+            blk = create_blackout(
+                conn,
+                day_after,
+                "13:00",
+                "16:00",
+                "技师外出校准仪器",
+                service_scope="检修",
+                idempotency_key="blk-idem-01",
+            )
+            self.assertEqual(blk["service_scope"], "设备检修")
+            self.assertEqual(blk["impacted_count"], 1)
+            self.assertEqual(blk["impacted_appointments"][0]["id"], repair_appt["id"])
+            self.assertEqual(blk["impacted_appointments"][0]["phone_masked"], "***8811")
+            self.assertNotIn("phone", blk["impacted_appointments"][0])
+            self.assertNotIn(haircut_appt["id"], [a["id"] for a in blk["impacted_appointments"]])
+
+            # Idempotent replay returns identical blackout without duplicating
+            blk_replay = create_blackout(
+                conn,
+                day_after,
+                "13:00",
+                "16:00",
+                "技师外出校准仪器",
+                service_scope="检修",
+                idempotency_key="blk-idem-01",
+            )
+            self.assertEqual(blk_replay["id"], blk["id"])
+            self.assertTrue(blk_replay.get("idempotent_replay"))
+
+            # Availability blocks 设备检修 & combo containing 设备检修, keeps 剪发造型 open
+            avail_repair = check_availability(conn, day_after, "设备检修")
+            s1300_repair = next(s for s in avail_repair["slots"] if s["start_at"] == f"{day_after}T13:00")
+            self.assertFalse(s1300_repair["available"])
+            self.assertEqual(s1300_repair["reason"], "blackout")
+            self.assertEqual(s1300_repair["blackout_reason"], "技师外出校准仪器")
+
+            avail_hair = check_availability(conn, day_after, "剪发造型")
+            s1300_hair = next(s for s in avail_hair["slots"] if s["start_at"] == f"{day_after}T13:00")
+            self.assertTrue(s1300_hair["available"])
+
+            with self.assertRaises(APIError) as ctx_combo:
+                book_appointment(
+                    conn, "连做撞封锁", "13900008844", "剪发造型 + 设备检修", f"{day_after}T12:30", duration_min=90
+                )
+            self.assertEqual(ctx_combo.exception.code, "SLOT_BLACKED_OUT")
+            self.assertEqual(ctx_combo.exception.status_code, 409)
+
+            # Cancelling repair_appt inside blackout must NOT falsely notify wl
+            cancelled = cancel_appointment(conn, appointment_id=repair_appt["id"])
+            self.assertEqual(cancelled.get("waitlist_matches", []), [])
+            wl_after = next(w for w in list_waitlist(conn) if w["id"] == wl["id"])
+            self.assertEqual(wl_after["status"], "waiting")
+
+            # Promoting wl into blacked-out slot raises 409 SLOT_BLACKED_OUT
+            with self.assertRaises(APIError) as ctx_promo:
+                promote_waitlist_entry(conn, wl["id"])
+            self.assertEqual(ctx_promo.exception.code, "SLOT_BLACKED_OUT")
+
+            # Delete blackout frees slot again
+            deleted = delete_blackout(conn, blk["id"])
+            self.assertTrue(deleted["deleted"])
+            avail_after = check_availability(conn, day_after, "设备检修")
+            self.assertTrue(
+                next(s for s in avail_after["slots"] if s["start_at"] == f"{day_after}T13:00")["available"]
+            )
+            self.assertEqual(find_impacted_appointments(conn, day_after, "13:00", "16:00", "设备检修"), [])
 
 
 if __name__ == "__main__":
