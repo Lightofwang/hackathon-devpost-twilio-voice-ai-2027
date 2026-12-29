@@ -129,3 +129,41 @@ Preserved the owner-approved CallDesk light five-view visual identity (slate/cob
 ### Honest Failures & Cost Disclosure
 - **5 remaining OOD rule-engine boundaries (`S33`–`S36`, `S49`)**: Vague non-clock time (`傍晚下班后左右`), simultaneous 2-person group booking (`约两位师傅`), forgotten caller identity & appointment ID, weather-conditional rescheduling, and ambiguous double-negation service exclusion (`别约洗头也别约剪发` — engine now safely refuses to book excluded services and asks the caller to pick from remaining options instead of blindly guessing `常规咨询`/`设备检修`).
 - **Cost & live telephony**: All tests and controlled experiments ran offline at **$0.00** external API cost; real Twilio PSTN dialing and live paid LLM comparisons were not executed in this offline environment.
+
+## 8. Improvement Round Record (2026-12-29 · 31 Tests Passing)
+
+### Features Added / Expanded
+- **Temporary & Service-Scoped Blackout Windows with Impacted-Caller Cascade** ([app/db.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/db.py), [app/models.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/models.py), [app/tools.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/tools.py), [app/main.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/main.py)):
+  - Added SQLite `blackouts` table (with future demo entry `BLK-DEMO01` at `today + 5 days` `12:00–13:00` `"午间消毒与设备巡检"` so existing tests/scenarios stay unaffected), `BlackoutCreateRequest`, and REST endpoints `GET /api/blackouts`, `POST /api/blackouts` (idempotent, duplicate 409, masked `impacted_appointments`), `DELETE /api/blackouts/{blackout_id}` (`BLK-...` 400/404 validation), and `POST /api/blackouts/{blackout_id}/notify-impacted` (server-side outbound reschedule reminder using DB phone without exposing raw phone to browser).
+  - Enforced `_find_blackout_conflict` across `check_availability` (`reason: "blackout"`, `blackout_reason`), `book_appointment`, `reschedule_appointment`, `PATCH /api/appointments/{id}`, and `promote_waitlist_entry` (`409 SLOT_BLACKED_OUT`). Scoped blackouts block both matching single services and combo services containing them while leaving unrelated services bookable.
+  - Hardened `notify_waitlist_for_released_slot` so cancelling an appointment inside an active blackout window does **not** falsely mark overlapping waitlist entries as `notified`.
+- **Pre-Name Slot Conflict / Blackout Probing & Voice Recovery** ([app/tools.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/tools.py), [app/brain.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/app/brain.py)):
+  - **Real UX bug fixed**: Previously, anonymous callers (`访客`) requesting an already-booked, blacked-out, or out-of-hours time were told `"好的，XX 有空档。请问怎么称呼您？"` before any conflict check ran. Added `probe_slot_status` and invoked it prior to asking for `customer_name`, giving immediate conflict/blackout reasons, nearest open alternatives, and preserving `last_conflict_*` for seamless waitlist follow-up.
+  - Surfaced blackout reasons on all-day closures and reschedule conflicts, and added reschedule waitlist-match count feedback (`"（后台已将 N 条同档候补标记为待回电通知）"`) to match `cancel`.
+- **Tests added**: 3 new comprehensive tests (`test_blackout_windows_service_scope_impacted_and_waitlist_guard`, `test_blackout_reason_pre_name_guard_and_reschedule_waitlist_feedback`, `test_blackout_rest_lifecycle_patch_guard_and_notify_impacted`) → **31/31 passing**.
+
+### Controlled Experiment Change (Before → After)
+- Expanded [experiment.py](file:///home/ubuntu/retrofit/hackathon-devpost-twilio-voice-ai-2027/experiment.py) from **62 → 74 scenarios** (+12 `blackout_and_recovery` scenarios `S63`–`S74` covering global blackout reason, pre-name blackout/conflict warnings, 2-turn blackout→waitlist, service-scoped blackout isolation & combo blocking, reschedule into blackout, reschedule waitlist count feedback, all-day blackout next-open recovery, cancel-inside-blackout no-false-notification, waitlist promote guard, and masked impacted-appointment reporting), added delta blackout violation checking in `_has_blackout_violation`, and added measured metric **Blackout & Pre-Name Accuracy**.
+
+| Metric | Before (62 Scenarios) | After (74 Scenarios) | Baselines (74 Scenarios: Stateless / Guarded 1-Turn) |
+| --- | --- | --- | --- |
+| End-to-End Task Completion | 57/62 (91.9%) | **69/74 (93.2%)** | 22/74 (29.7%) / 30/74 (40.5%) |
+| Multi-Turn Slot Retention | 6/6 (100.0%) | **6/6 (100.0%)** | 2/6 (33.3%) / 2/6 (33.3%) |
+| Recovery & Disambiguation | 6/6 (100.0%) | **6/6 (100.0%)** | 2/6 (33.3%) / 4/6 (66.7%) |
+| Context, Lookup & Takeover | 12/12 (100.0%) | **12/12 (100.0%)** | 1/12 (8.3%) / 1/12 (8.3%) |
+| Waitlist & Combo Accuracy | 13/13 (100.0%) | **13/13 (100.0%)** | 1/13 (7.7%) / 2/13 (15.4%) |
+| Blackout & Pre-Name Accuracy | N/A (new metric) | **12/12 (100.0%)** | 2/12 (16.7%) / 3/12 (25.0%) |
+| Constraint / Idempotency Violations | 0 | **0** | 13 / 1 |
+| Raw Phone PII Leaks | 0 | **0** | 3 / 0 |
+| Latency (Mean / P95 / P99 ms) | 0.802 / 1.273 / 1.936 | **0.84 / 1.272 / 1.733** | 0.339/0.519/0.854 / 0.372/0.796/0.912 |
+| External LLM/API Cost | $0.00 | **$0.00** | $0.00 / $0.00 |
+
+### Design & Visual Audit Problems Fixed
+Preserved the owner-approved CallDesk light five-view visual identity (slate/cobalt/emerald, inline SVG icons with uniform 1.75px stroke, zero emoji) and inspected `after-overview.png`, `after-overview-final.png` (`docs/screenshot-home.png`), `after-calendar.png`, `after-calendar-final.png`, `after-desk-final.png`, and `after-mobile.png` (`390×844`) via headless Chromium:
+1. **Calendar upper-left empty whitespace & indistinguishable blocked slots (`after-calendar.png` → `after-calendar-final.png`)**: Stretching `.calendar-grid` left blank space under the 4 rows of slots while `已占` and `停接` weren't differentiated. Added amber `.slot-btn.blackout` (`停接` with reason tooltip) vs slate `.slot-btn.busy` (`已占`), a 3-swatch legend with live counts (`空闲 14 · 已占 2 · 停接 2`), and a `当日停接窗口` summary note inside the card, plus the full-width `临时停接与午休封锁` panel with impacted-appointment amber alert banner and one-click `通知受影响客户`.
+2. **Overview hero wrap, consistent latency units & `/favicon.ico` 404 (`after-overview.png` → `docs/screenshot-home.png`)**: Fixed awkward mid-word line break (`先预\n检原因`) in `.hero-desc`, updated the ledger to measured 74-scenario numbers with unified `ms` unit formatting (`均值 0.84 · P95 1.272 · P99 1.733 ms`), and added an inline SVG favicon to eliminate the `404 /favicon.ico` browser request observed in `uvicorn.log`.
+3. **Diagnostic note**: Chromium `--virtual-time-budget` hung on the persistent SSE stream (`/api/calls/events`) in `/#call-desk`; capturing without `--virtual-time-budget` rendered `after-desk-final.png` cleanly.
+
+### Honest Failures & Cost Disclosure
+- **5 remaining OOD rule-engine boundaries (`S33`–`S36`, `S49`)**: Vague non-clock time (`傍晚下班后左右`), simultaneous 2-person group booking (`约两位师傅`), forgotten caller identity & appointment ID, weather-conditional rescheduling, and ambiguous double-negation service exclusion (`别约洗头也别约剪发` — engine safely refuses to book excluded services and asks the caller to pick from remaining options).
+- **Cost & live telephony**: All tests and controlled experiments ran offline at **$0.00** external API cost; real Twilio PSTN dialing and live paid LLM comparisons were not executed in this offline environment. Note also that our initial run of `experiment.py` flagged `1` blackout violation on `S71` because pre-existing seeded `APT-DEMO02` overlapped the newly added all-day test blackout; we updated the harness to measure delta violations (`after - before`) introduced during each scenario.
