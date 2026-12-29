@@ -194,6 +194,8 @@
             if ($("view-calendar").classList.contains("active")) loadWaitlist();
           } else if (data.type === "waitlist_joined" || data.type === "waitlist_promoted") {
             if ($("view-calendar").classList.contains("active")) loadWaitlist();
+          } else if (data.type === "blackout_created" || data.type === "blackout_deleted") {
+            if ($("view-calendar").classList.contains("active")) loadCalendar();
           } else if (data.type === "turn" && data.call_id === state.activeCallId && data.taken_over) {
             renderCallerContext(data.caller_context);
           }
@@ -489,17 +491,55 @@
       api(`/api/availability?date=${encodeURIComponent(dateVal)}&service=${encodeURIComponent(serviceVal)}`),
       api(showAll ? "/api/appointments" : `/api/appointments?date=${encodeURIComponent(dateVal)}`),
       loadWaitlist(),
+      loadBlackouts(),
     ]);
     const board = $("slotsBoard");
+    const openCnt = avail.slots.filter((s) => s.available).length;
+    const bookedCnt = avail.slots.filter((s) => !s.available && s.reason === "booked").length;
+    const blkCnt = avail.slots.filter((s) => !s.available && s.reason === "blackout").length;
+    $("slotCountOpen").textContent = String(openCnt);
+    $("slotCountBooked").textContent = String(bookedCnt);
+    $("slotCountBlackout").textContent = String(blkCnt);
+
+    const dayBlks = avail.blackouts || [];
+    const noteEl = $("dayBlackoutSummary");
+    if (dayBlks.length) {
+      noteEl.innerHTML =
+        "<strong>当日停接窗口：</strong>" +
+        dayBlks
+          .map((b) => {
+            const sc = b.service_scope ? `（${escapeHtml(b.service_scope)}）` : "（全部服务）";
+            return `${escapeHtml(b.start_time)}–${escapeHtml(b.end_time)} ${escapeHtml(b.reason)}${sc}`;
+          })
+          .join("；");
+      noteEl.classList.remove("hidden");
+    } else {
+      noteEl.classList.add("hidden");
+    }
+
     if (!avail.slots.length) {
       board.innerHTML = '<div class="muted">当日暂无可预约时段（非营业日）</div>';
     } else {
       board.innerHTML = avail.slots
         .map((s) => {
           const hhmm = s.start_at.split("T")[1];
-          const cls = s.available ? "open" : "busy";
-          const label = s.available ? `${hhmm} 空闲` : `${hhmm} 不可用`;
-          return `<button type="button" class="slot-btn ${cls}" data-start="${escapeHtml(s.start_at)}" ${
+          let cls = "open";
+          let label = `${hhmm} 空闲`;
+          let title = "";
+          if (!s.available) {
+            if (s.reason === "blackout") {
+              cls = "blackout";
+              label = `${hhmm} 停接`;
+              title = ` title="${escapeHtml("停接原因：" + (s.blackout_reason || "临时停接"))}"`;
+            } else if (s.reason === "booked") {
+              cls = "busy";
+              label = `${hhmm} 已占`;
+            } else {
+              cls = "busy";
+              label = `${hhmm} 不可用`;
+            }
+          }
+          return `<button type="button" class="slot-btn ${cls}" data-start="${escapeHtml(s.start_at)}"${title} ${
             s.available ? "" : "disabled"
           }>${escapeHtml(label)}</button>`;
         })
@@ -686,6 +726,118 @@
 
   $("wlStatusFilter").addEventListener("change", loadWaitlist);
   $("wlRefreshBtn").addEventListener("click", loadWaitlist);
+
+  // Blackout Windows Management
+  async function notifyBlackoutImpacted(blackoutId) {
+    try {
+      const res = await api(`/api/blackouts/${encodeURIComponent(blackoutId)}/notify-impacted`, {
+        method: "POST",
+      });
+      const skipNote = res.skipped_no_phone ? `，${res.skipped_no_phone} 条未留号码` : "";
+      showToast(`已发起 ${res.notified_count} 路改期提醒外呼（脱敏）${skipNote}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function loadBlackouts() {
+    const onlySelected = $("blkFilterSelectedDate").checked;
+    const dateVal = $("calDateInput").value || state.selectedDate;
+    const qs = onlySelected ? `?date=${encodeURIComponent(dateVal)}` : `?from_date=${encodeURIComponent(formatLocalDate(new Date()))}`;
+    const res = await api(`/api/blackouts${qs}`);
+    const items = res.items || [];
+    $("blkCountBadge").textContent = `${items.length} 条生效`;
+    $("blkCountBadge").className = items.length ? "pill pill-warn" : "pill pill-idle";
+
+    const box = $("blackoutList");
+    if (!items.length) {
+      box.innerHTML = '<div class="muted">当前无生效中的临时停接或午休封锁时段</div>';
+      return;
+    }
+    box.innerHTML = items
+      .map((b) => {
+        const scopeLabel = b.service_scope ? escapeHtml(b.service_scope) : "全部服务";
+        const impacted = Number(b.impacted_count || 0);
+        return `
+          <div class="waitlist-item ${impacted > 0 ? "is-impacted" : ""}">
+            <div class="waitlist-item-head">
+              <div><strong>${escapeHtml(b.block_date)}</strong> · ${escapeHtml(b.start_time)}–${escapeHtml(b.end_time)}</div>
+              <span class="pill ${impacted > 0 ? "pill-warn" : "pill-idle"}">${impacted > 0 ? `影响 ${impacted} 个预约` : scopeLabel}</span>
+            </div>
+            <div class="hint-text">
+              原因：${escapeHtml(b.reason)} · 范围：${scopeLabel} · <code>${escapeHtml(b.id)}</code>
+            </div>
+            <div class="waitlist-item-actions">
+              ${
+                impacted > 0
+                  ? `<button type="button" class="btn btn-sm btn-primary" data-blk-notify="${escapeHtml(b.id)}">通知受影响客户</button>`
+                  : ""
+              }
+              <button type="button" class="btn btn-sm btn-danger" data-blk-del="${escapeHtml(b.id)}">移除停接</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    box.querySelectorAll("[data-blk-notify]").forEach((btn) => {
+      btn.addEventListener("click", () => notifyBlackoutImpacted(btn.dataset.blkNotify));
+    });
+    box.querySelectorAll("[data-blk-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/api/blackouts/${encodeURIComponent(btn.dataset.blkDel)}`, { method: "DELETE" });
+          $("blackoutImpactBanner").classList.add("hidden");
+          showToast("已移除停接时段并恢复可约");
+          loadCalendar();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+  }
+
+  $("blkFilterSelectedDate").addEventListener("change", loadBlackouts);
+  $("blkRefreshBtn").addEventListener("click", loadBlackouts);
+  $("blackoutForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const created = await api("/api/blackouts", {
+        method: "POST",
+        body: JSON.stringify({
+          block_date: $("blkDateInput").value,
+          start_time: $("blkStartInput").value,
+          end_time: $("blkEndInput").value,
+          reason: $("blkReasonInput").value.trim(),
+          service_scope: $("blkServiceSelect").value,
+        }),
+      });
+      const impacted = created.impacted_appointments || [];
+      const banner = $("blackoutImpactBanner");
+      if (impacted.length) {
+        const listText = impacted
+          .map((a) => `${a.customer_name} (${a.phone_masked}) · ${a.start_at} ${a.service} [${a.id}]`)
+          .join("；");
+        banner.innerHTML = `
+          <div class="impact-banner-copy">
+            <strong>检测到 ${impacted.length} 个已预约时段与「${escapeHtml(created.reason)}」重叠</strong>
+            <span>${escapeHtml(listText)}</span>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="bannerNotifyBtn">立即提醒受影响客户</button>
+        `;
+        banner.classList.remove("hidden");
+        $("bannerNotifyBtn").addEventListener("click", () => notifyBlackoutImpacted(created.id));
+        showToast(`已新增停接 ${created.id}，注意 ${impacted.length} 个预约受影响`);
+      } else {
+        banner.classList.add("hidden");
+        showToast(`已新增停接时段：${created.id}`);
+      }
+      $("blkReasonInput").value = "";
+      loadCalendar();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
   $("waitlistForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -883,6 +1035,10 @@
     $("calServiceSelect").innerHTML = opts;
     $("bookServiceSelect").innerHTML = opts;
     $("wlServiceSelect").innerHTML = opts;
+    const scopeOpts = (services || [])
+      .map((s) => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)}</option>`)
+      .join("");
+    $("blkServiceSelect").innerHTML = `<option value="">全部服务</option>${scopeOpts}`;
   }
 
   function addServiceRow(svc = { name: "", aliases: [], duration_min: 30, price: 0 }) {
@@ -987,6 +1143,7 @@
     });
     $("calDateInput").value = state.selectedDate;
     $("wlDateInput").value = state.selectedDate;
+    $("blkDateInput").value = state.selectedDate;
     $("bookStartAtInput").value = `${state.selectedDate}T15:00`;
     await loadHealth();
     await loadSettings();
