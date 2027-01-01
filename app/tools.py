@@ -445,15 +445,20 @@ def probe_slot_status(
 
 
 def _row_to_appointment(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "customer_name": row["customer_name"],
         "phone": row["phone"],
         "phone_masked": mask_phone(row["phone"]),
+        "has_phone": bool(str(row["phone"] or "").strip()),
         "service": row["service"],
         "start_at": row["start_at"],
         "duration_min": int(row["duration_min"]),
         "status": row["status"],
+        "confirmation_status": row["confirmation_status"] if "confirmation_status" in keys else "unconfirmed",
+        "reminded_at": row["reminded_at"] if "reminded_at" in keys else "",
+        "confirmed_at": row["confirmed_at"] if "confirmed_at" in keys else "",
         "notes": row["notes"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -1169,17 +1174,29 @@ def reschedule_appointment(
 
     now_iso = utc_now_iso()
     normalized = new_dt.strftime("%Y-%m-%dT%H:%M")
-    conn.execute(
-        """
-        UPDATE appointments
-        SET start_at = ?, service = ?, duration_min = ?, status = 'rescheduled', updated_at = ?
-        WHERE id = ?
-        """,
-        (normalized, target_service, duration_min, now_iso, row["id"]),
-    )
+    time_changed = old_start_at != normalized
+    if time_changed:
+        conn.execute(
+            """
+            UPDATE appointments
+            SET start_at = ?, service = ?, duration_min = ?, status = 'rescheduled',
+                confirmation_status = 'unconfirmed', reminded_at = '', confirmed_at = '', updated_at = ?
+            WHERE id = ?
+            """,
+            (normalized, target_service, duration_min, now_iso, row["id"]),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE appointments
+            SET start_at = ?, service = ?, duration_min = ?, status = 'rescheduled', updated_at = ?
+            WHERE id = ?
+            """,
+            (normalized, target_service, duration_min, now_iso, row["id"]),
+        )
     updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
     result = _row_to_appointment(updated)
-    if old_start_at != normalized:
+    if time_changed:
         matches = notify_waitlist_for_released_slot(conn, row["id"], old_start_at, old_duration, old_service)
         if matches:
             result["waitlist_matches"] = matches
@@ -1213,7 +1230,11 @@ def cancel_appointment(
     )
     now_iso = utc_now_iso()
     conn.execute(
-        "UPDATE appointments SET status = 'cancelled', updated_at = ? WHERE id = ?",
+        """
+        UPDATE appointments
+        SET status = 'cancelled', confirmation_status = 'unconfirmed', confirmed_at = '', updated_at = ?
+        WHERE id = ?
+        """,
         (now_iso, row["id"]),
     )
     updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
@@ -1229,6 +1250,204 @@ def cancel_appointment(
         result["waitlist_matches"] = matches
     _save_idempotent_result(conn, "cancel_appointment", idempotency_key, result)
     return result
+
+
+VALID_CONFIRMATION_STATUSES = ("unconfirmed", "reminded", "confirmed", "reschedule_requested")
+
+
+def confirm_appointment(
+    conn: sqlite3.Connection,
+    appointment_id: Optional[str] = None,
+    customer_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    date_hint: Optional[str] = None,
+    service_hint: Optional[str] = None,
+    disambiguate: bool = False,
+    idempotency_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Confirm attendance for an existing active appointment (idempotent, disambiguates multiples)."""
+    cached = _get_idempotent_result(conn, "confirm_appointment", idempotency_key)
+    if cached is not None:
+        return cached
+
+    row = _find_target_appointment(
+        conn,
+        appointment_id=appointment_id,
+        customer_name=customer_name,
+        phone=phone,
+        date_hint=date_hint,
+        service_hint=service_hint,
+        disambiguate=disambiguate,
+    )
+    if row["status"] == "cancelled":
+        raise APIError("APPOINTMENT_CANCELLED", f"预约 {row['id']} 已取消，无法确认到店", 409)
+    if row["status"] == "done":
+        raise APIError("APPOINTMENT_DONE", f"预约 {row['id']} 已完成，无需重复确认", 409)
+
+    now_iso = utc_now_iso()
+    existing_confirmed_at = str(row["confirmed_at"] or "").strip() if "confirmed_at" in row.keys() else ""
+    conn.execute(
+        """
+        UPDATE appointments
+        SET confirmation_status = 'confirmed',
+            confirmed_at = ?,
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (existing_confirmed_at or now_iso, now_iso, row["id"]),
+    )
+    updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
+    result = _row_to_appointment(updated)
+    _save_idempotent_result(conn, "confirm_appointment", idempotency_key, result)
+    return result
+
+
+def mark_appointment_reminded(conn: sqlite3.Connection, appointment_id: str) -> Optional[dict[str, Any]]:
+    """Record that an outbound reminder was triggered without downgrading already-confirmed bookings."""
+    row = conn.execute("SELECT * FROM appointments WHERE UPPER(id) = UPPER(?)", (appointment_id.strip(),)).fetchone()
+    if not row or row["status"] not in ("booked", "rescheduled"):
+        return None
+    now_iso = utc_now_iso()
+    current = row["confirmation_status"] if "confirmation_status" in row.keys() else "unconfirmed"
+    next_status = current if current == "confirmed" else "reminded"
+    conn.execute(
+        """
+        UPDATE appointments
+        SET confirmation_status = ?, reminded_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (next_status, now_iso, now_iso, row["id"]),
+    )
+    updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
+    return _row_to_appointment(updated)
+
+
+def mark_appointment_reschedule_requested(conn: sqlite3.Connection, appointment_id: str) -> Optional[dict[str, Any]]:
+    """Flag an active appointment when a caller signals reschedule intent during a reminder call."""
+    row = conn.execute("SELECT * FROM appointments WHERE UPPER(id) = UPPER(?)", (appointment_id.strip(),)).fetchone()
+    if not row or row["status"] not in ("booked", "rescheduled"):
+        return None
+    now_iso = utc_now_iso()
+    conn.execute(
+        """
+        UPDATE appointments
+        SET confirmation_status = 'reschedule_requested', confirmed_at = '', updated_at = ?
+        WHERE id = ?
+        """,
+        (now_iso, row["id"]),
+    )
+    updated = conn.execute("SELECT * FROM appointments WHERE id = ?", (row["id"],)).fetchone()
+    return _row_to_appointment(updated)
+
+
+def get_confirmation_summary(conn: sqlite3.Connection, target_date: str) -> dict[str, Any]:
+    """Return confirmation funnel counts for active appointments on a given date."""
+    d = normalize_date_str(target_date).isoformat()
+    day_blackouts = _fetch_day_blackouts(conn, d)
+    rows = conn.execute(
+        """
+        SELECT * FROM appointments
+        WHERE start_at LIKE ? AND status IN ('booked', 'rescheduled')
+        ORDER BY start_at ASC
+        """,
+        (f"{d}%",),
+    ).fetchall()
+
+    counts = {
+        "date": d,
+        "total_active": len(rows),
+        "unconfirmed": 0,
+        "reminded": 0,
+        "confirmed": 0,
+        "reschedule_requested": 0,
+        "blackout_impacted": 0,
+        "missing_phone": 0,
+    }
+    for r in rows:
+        cs = r["confirmation_status"] if "confirmation_status" in r.keys() else "unconfirmed"
+        if cs in ("unconfirmed", "reminded", "confirmed", "reschedule_requested"):
+            counts[cs] += 1
+        else:
+            counts["unconfirmed"] += 1
+        if not str(r["phone"] or "").strip():
+            counts["missing_phone"] += 1
+        st = normalize_start_at(r["start_at"])
+        if _find_blackout_conflict(day_blackouts, st, int(r["duration_min"]), r["service"]):
+            counts["blackout_impacted"] += 1
+    return counts
+
+
+def list_unconfirmed_for_reminder(
+    conn: sqlite3.Connection,
+    target_date: str,
+    include_reminded: bool = False,
+) -> dict[str, Any]:
+    """Plan outbound reminders for active appointments on a date, separating skipped cases cleanly."""
+    d = normalize_date_str(target_date).isoformat()
+    day_blackouts = _fetch_day_blackouts(conn, d)
+    rows = conn.execute(
+        """
+        SELECT * FROM appointments
+        WHERE start_at LIKE ? AND status IN ('booked', 'rescheduled')
+        ORDER BY start_at ASC
+        """,
+        (f"{d}%",),
+    ).fetchall()
+
+    eligible: list[dict[str, Any]] = []
+    skipped_confirmed = 0
+    skipped_already_reminded = 0
+    skipped_no_phone = 0
+    skipped_blackout = 0
+    blackout_items: list[dict[str, Any]] = []
+
+    for r in rows:
+        cs = r["confirmation_status"] if "confirmation_status" in r.keys() else "unconfirmed"
+        if cs == "confirmed":
+            skipped_confirmed += 1
+            continue
+        if cs == "reminded" and not include_reminded:
+            skipped_already_reminded += 1
+            continue
+        st = normalize_start_at(r["start_at"])
+        blk = _find_blackout_conflict(day_blackouts, st, int(r["duration_min"]), r["service"])
+        if blk:
+            skipped_blackout += 1
+            blackout_items.append(
+                {
+                    "id": r["id"],
+                    "customer_name": r["customer_name"],
+                    "phone_masked": mask_phone(r["phone"]),
+                    "start_at": r["start_at"],
+                    "reason": blk["reason"],
+                }
+            )
+            continue
+        phone = str(r["phone"] or "").strip()
+        if not phone:
+            skipped_no_phone += 1
+            continue
+        eligible.append(
+            {
+                "id": r["id"],
+                "customer_name": r["customer_name"],
+                "phone": phone,
+                "phone_masked": mask_phone(phone),
+                "service": r["service"],
+                "start_at": r["start_at"],
+                "duration_min": int(r["duration_min"]),
+            }
+        )
+
+    return {
+        "date": d,
+        "eligible": eligible,
+        "skipped_confirmed": skipped_confirmed,
+        "skipped_already_reminded": skipped_already_reminded,
+        "skipped_no_phone": skipped_no_phone,
+        "skipped_blackout": skipped_blackout,
+        "blackout_items": blackout_items,
+    }
 
 
 def lookup_ticket(

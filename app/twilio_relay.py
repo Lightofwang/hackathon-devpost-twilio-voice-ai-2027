@@ -21,6 +21,7 @@ from app.brain import DialogueBrain
 from app.config import AppConfig, mask_phone
 from app.db import db_session, generate_id, load_settings, utc_now_iso
 from app.models import APIError
+from app.tools import mark_appointment_reminded, mark_appointment_reschedule_requested
 
 logger = logging.getLogger("calldesk.twilio")
 
@@ -28,6 +29,7 @@ OUTCOME_BY_INTENT = {
     "book": "booked",
     "reschedule": "rescheduled",
     "cancel": "cancelled",
+    "confirm": "confirmed",
     "waitlist": "waitlist_joined",
     "lookup_ticket": "ticket_lookup",
     "lookup_appointment": "appointment_lookup",
@@ -433,12 +435,14 @@ async def handle_relay_websocket(
                 caller_phone = str(event.get("from") or "")
                 custom_params = event.get("customParameters") if isinstance(event.get("customParameters"), dict) else {}
                 param_name = str(custom_params.get("callerName") or "").strip()
+                param_purpose = str(custom_params.get("purpose") or "").strip()
+                param_appt_id = str(custom_params.get("appointmentId") or "").strip().upper()
                 masked = mask_phone(caller_phone)
                 display_name = param_name or f"来电 {masked}"
                 old_call_id = call_id
-                if call_sid:
-                    candidate_id = f"CALL-{call_sid}"
-                    with db_session(config.db_path) as conn:
+                with db_session(config.db_path) as conn:
+                    if call_sid:
+                        candidate_id = f"CALL-{call_sid}"
                         existing = conn.execute("SELECT id FROM calls WHERE id = ?", (candidate_id,)).fetchone()
                         if existing:
                             call_id = candidate_id
@@ -449,6 +453,18 @@ async def handle_relay_websocket(
                                 "UPDATE calls SET twilio_sid = ?, phone_masked = ?, caller_name = ? WHERE id = ?",
                                 (call_sid, masked, display_name, call_id),
                             )
+                    if param_purpose or param_appt_id:
+                        st_row = conn.execute("SELECT state_json FROM calls WHERE id = ?", (call_id,)).fetchone()
+                        st = json.loads(st_row["state_json"]) if st_row and st_row["state_json"] else {}
+                        if param_purpose:
+                            st["call_purpose"] = param_purpose
+                        if param_appt_id:
+                            st.setdefault("slots", {})["appointment_id"] = param_appt_id
+                            st["awaiting_slot"] = "confirm_choice" if param_purpose == "appointment_reminder" else st.get("awaiting_slot")
+                        conn.execute(
+                            "UPDATE calls SET state_json = ? WHERE id = ?",
+                            (json.dumps(st, ensure_ascii=False), call_id),
+                        )
                 if hub:
                     if call_id != old_call_id:
                         hub.rename(old_call_id, call_id, display_name, masked)
@@ -492,13 +508,25 @@ async def handle_relay_websocket(
                 if digit in ("#", "*"):
                     await websocket.send_json({"type": "sendDigits", "digits": digit})
                     continue
-                mapped = dtmf_utterances.get(digit, f"按键 {digit}")
                 turn_index += 1
                 t0 = time.monotonic()
                 with db_session(config.db_path) as conn:
                     row = conn.execute("SELECT state_json, caller_name, phone_masked FROM calls WHERE id = ?", (call_id,)).fetchone()
                     state = json.loads(row["state_json"]) if row and row["state_json"] else {}
                     c_name = row["caller_name"] if row else "语音来电"
+                    reminder_appt = (state.get("slots") or {}).get("appointment_id")
+                    if state.get("call_purpose") == "appointment_reminder" and reminder_appt:
+                        reminder_dtmf = {
+                            "1": f"确认我的预约 {reminder_appt}",
+                            "2": f"我想改期 {reminder_appt}",
+                            "3": f"取消我的预约 {reminder_appt}",
+                            "0": "我要转人工",
+                        }
+                        if digit == "2":
+                            mark_appointment_reschedule_requested(conn, reminder_appt)
+                        mapped = reminder_dtmf.get(digit, dtmf_utterances.get(digit, f"按键 {digit}"))
+                    else:
+                        mapped = dtmf_utterances.get(digit, f"按键 {digit}")
                     res = brain.process_turn(
                         conn,
                         call_id=call_id,
@@ -597,8 +625,13 @@ async def dispatch_outbound_call(
 
         reminder_text = custom_message or (
             f"您好 {customer_name}，这里是 CallDesk 智能语音回访：{appt_info or '提醒您留意近期预约安排'}。"
-            "如需改期或取消，请直接回复或回拨本号码。"
+            "按 1 或回复「确认」表示准时到店，按 2 改期，按 3 取消预约。"
         )
+        updated_conf_status: Optional[str] = None
+        if purpose == "appointment_reminder" and appointment_id and appointment_id.strip():
+            reminded_row = mark_appointment_reminded(conn, appointment_id.strip())
+            if reminded_row:
+                updated_conf_status = reminded_row["confirmation_status"]
 
         if config.twilio_configured:
             twiml_payload = (
@@ -648,6 +681,7 @@ async def dispatch_outbound_call(
                 "to_masked": masked,
                 "purpose": purpose,
                 "message": reminder_text,
+                **({"confirmation_status": updated_conf_status} if updated_conf_status else {}),
             }
 
         # Zero-key local simulation mode
@@ -676,4 +710,5 @@ async def dispatch_outbound_call(
             "to_masked": masked,
             "purpose": purpose,
             "message": reminder_text,
+            **({"confirmation_status": updated_conf_status} if updated_conf_status else {}),
         }

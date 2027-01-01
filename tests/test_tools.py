@@ -15,15 +15,20 @@ from app.tools import (
     cancel_appointment,
     cancel_waitlist_entry,
     check_availability,
+    confirm_appointment,
     create_blackout,
     delete_blackout,
     escalate_to_human,
     find_impacted_appointments,
     get_caller_context,
+    get_confirmation_summary,
     list_blackouts,
+    list_unconfirmed_for_reminder,
     list_waitlist,
     lookup_appointments,
     lookup_ticket,
+    mark_appointment_reminded,
+    mark_appointment_reschedule_requested,
     promote_waitlist_entry,
     reschedule_appointment,
     resolve_combo_service,
@@ -372,6 +377,108 @@ class TestBusinessTools(unittest.TestCase):
                 next(s for s in avail_after["slots"] if s["start_at"] == f"{day_after}T13:00")["available"]
             )
             self.assertEqual(find_impacted_appointments(conn, day_after, "13:00", "16:00", "设备检修"), [])
+
+    def test_confirmation_lifecycle_reschedule_reset_and_batch_remind_planner(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # 1. Confirm seeded APT-DEMO02 idempotently
+            c1 = confirm_appointment(conn, appointment_id="APT-DEMO02", idempotency_key="cfm-01")
+            self.assertEqual(c1["confirmation_status"], "confirmed")
+            self.assertTrue(c1["confirmed_at"])
+            c2 = confirm_appointment(conn, appointment_id="APT-DEMO02", idempotency_key="cfm-01")
+            self.assertTrue(c2.get("idempotent_replay"))
+            self.assertEqual(c2["confirmed_at"], c1["confirmed_at"])
+
+            # Marking reminded MUST NOT downgrade an already-confirmed booking
+            rem_keep = mark_appointment_reminded(conn, "APT-DEMO02")
+            self.assertEqual(rem_keep["confirmation_status"], "confirmed")
+
+            # 2. Rescheduling a confirmed appointment resets confirmation_status back to unconfirmed
+            moved = reschedule_appointment(
+                conn, new_start_at=f"{day_after}T11:00", appointment_id="APT-DEMO02"
+            )
+            self.assertEqual(moved["confirmation_status"], "unconfirmed")
+            self.assertEqual(moved["confirmed_at"], "")
+            self.assertEqual(moved["reminded_at"], "")
+
+            # Confirm again, then flag reschedule_requested, then cancel clears confirmed_at
+            confirm_appointment(conn, appointment_id="APT-DEMO02")
+            flagged = mark_appointment_reschedule_requested(conn, "APT-DEMO02")
+            self.assertEqual(flagged["confirmation_status"], "reschedule_requested")
+            confirm_appointment(conn, appointment_id="APT-DEMO02")
+            cancelled = cancel_appointment(conn, appointment_id="APT-DEMO02")
+            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertEqual(cancelled["confirmation_status"], "unconfirmed")
+            self.assertEqual(cancelled["confirmed_at"], "")
+
+            with self.assertRaises(APIError) as ctx_can:
+                confirm_appointment(conn, appointment_id="APT-DEMO02")
+            self.assertEqual(ctx_can.exception.code, "APPOINTMENT_CANCELLED")
+
+            # 3. Planner separates eligible, confirmed, already_reminded, missing_phone, and blackout_impacted
+            a_ok = book_appointment(conn, "待提醒甲", "13900001111", "剪发造型", f"{tomorrow}T09:30")
+            a_cfm = book_appointment(conn, "已确认乙", "13900002222", "剪发造型", f"{tomorrow}T11:00")
+            a_rem = book_appointment(conn, "已提醒丙", "13900003333", "剪发造型", f"{tomorrow}T13:00")
+            book_appointment(conn, "无号丁", "", "剪发造型", f"{tomorrow}T14:00")
+            book_appointment(conn, "停接戊", "13900005555", "剪发造型", f"{tomorrow}T15:30")
+            confirm_appointment(conn, appointment_id=a_cfm["id"])
+            mark_appointment_reminded(conn, a_rem["id"])
+            create_blackout(conn, tomorrow, "15:00", "16:30", "设备巡检")
+
+            plan = list_unconfirmed_for_reminder(conn, tomorrow, include_reminded=False)
+            self.assertEqual([x["id"] for x in plan["eligible"]], [a_ok["id"]])
+            self.assertEqual(plan["skipped_confirmed"], 1)
+            self.assertEqual(plan["skipped_already_reminded"], 1)
+            self.assertEqual(plan["skipped_no_phone"], 1)
+            self.assertEqual(plan["skipped_blackout"], 1)
+            self.assertEqual(plan["blackout_items"][0]["phone_masked"], "***5555")
+            self.assertNotIn("13900005555", str(plan["blackout_items"]))
+
+            plan_inc = list_unconfirmed_for_reminder(conn, tomorrow, include_reminded=True)
+            self.assertEqual(sorted(x["id"] for x in plan_inc["eligible"]), sorted([a_ok["id"], a_rem["id"]]))
+
+            summary = get_confirmation_summary(conn, tomorrow)
+            self.assertEqual(summary["total_active"], 5)
+            self.assertEqual(summary["confirmed"], 1)
+            self.assertEqual(summary["reminded"], 1)
+            self.assertEqual(summary["unconfirmed"], 3)
+            self.assertEqual(summary["blackout_impacted"], 1)
+            self.assertEqual(summary["missing_phone"], 1)
+
+        # 4. Legacy DB schema migration check (pre-confirmation columns absent)
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            legacy_path = tmp.name
+        try:
+            with db_session(legacy_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE appointments (
+                        id TEXT PRIMARY KEY,
+                        customer_name TEXT NOT NULL,
+                        phone TEXT NOT NULL DEFAULT '',
+                        service TEXT NOT NULL,
+                        start_at TEXT NOT NULL,
+                        duration_min INTEGER NOT NULL DEFAULT 30,
+                        status TEXT NOT NULL DEFAULT 'booked',
+                        notes TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO appointments VALUES ('APT-LEG01','老客户','13800009999','剪发造型',?,30,'booked','','','')",
+                    (f"{day_after}T10:00",),
+                )
+            init_db(legacy_path, seed=False)
+            with db_session(legacy_path) as conn:
+                row = conn.execute("SELECT * FROM appointments WHERE id = 'APT-LEG01'").fetchone()
+                self.assertEqual(row["confirmation_status"], "unconfirmed")
+                self.assertEqual(row["confirmed_at"], "")
+        finally:
+            if os.path.exists(legacy_path):
+                os.remove(legacy_path)
 
 
 if __name__ == "__main__":

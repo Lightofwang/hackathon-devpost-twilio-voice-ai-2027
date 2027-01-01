@@ -55,7 +55,13 @@ class AppointmentPatchRequest(BaseModel):
     start_at: Optional[str] = Field(default=None, min_length=10, max_length=32)
     duration_min: Optional[int] = Field(default=None, ge=5, le=480)
     status: Optional[str] = Field(default=None, max_length=32)
+    confirmation_status: Optional[str] = Field(default=None, max_length=32)
     notes: Optional[str] = Field(default=None, max_length=300)
+
+
+class AppointmentRemindBatchRequest(BaseModel):
+    date: str = Field(..., min_length=10, max_length=10)
+    include_reminded: bool = Field(default=False)
 
 
 class WaitlistCreateRequest(BaseModel):

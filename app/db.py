@@ -30,6 +30,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "booking_confirmed": "已为{customer_name}预约{start_at}的{service}（时长{duration_min}分钟），预约号 {appointment_id}。",
         "reschedule_confirmed": "已将您的预约（{appointment_id}）改期至 {start_at}。",
         "cancel_confirmed": "已为您取消预约（{appointment_id}），该时段已重新释放。",
+        "confirm_confirmed": "好的，已为您确认预约 {appointment_id}：{start_at} 的{service}（时长{duration_min}分钟）。我们届时准时为您保留时段，期待您的光临！",
         "waitlist_confirmed": "已为您登记候补（{waitlist_id}），日期 {desired_date}{time_label}，项目 {service}。一旦有空位释放，系统会第一时间提醒门店回电。",
         "escalate": "好的，已为您创建人工跟进工单 {ticket_id}，客服人员预计{eta}回电联系您。",
         "fallback": "抱歉我没完全听清。您可以说“预约明天下午三点剪头发”、“改期”、“取消预约”、“查工单 TK-1001”或“转人工”。",
@@ -78,6 +79,13 @@ def db_session(db_path: str) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    """Safely add a missing column to an existing SQLite table for backward-compatible upgrades."""
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
 def init_db(db_path: str, seed: bool = True) -> None:
     """Create tables if missing and optionally seed initial demo data."""
     with db_session(db_path) as conn:
@@ -91,6 +99,9 @@ def init_db(db_path: str, seed: bool = True) -> None:
                 start_at TEXT NOT NULL,
                 duration_min INTEGER NOT NULL DEFAULT 30,
                 status TEXT NOT NULL DEFAULT 'booked',
+                confirmation_status TEXT NOT NULL DEFAULT 'unconfirmed',
+                reminded_at TEXT NOT NULL DEFAULT '',
+                confirmed_at TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -189,6 +200,15 @@ def init_db(db_path: str, seed: bool = True) -> None:
             CREATE INDEX IF NOT EXISTS idx_blackouts_date ON blackouts(block_date);
             """
         )
+        # Upgrade pre-existing SQLite files created before confirmation tracking existed
+        _ensure_column(
+            conn,
+            "appointments",
+            "confirmation_status",
+            "confirmation_status TEXT NOT NULL DEFAULT 'unconfirmed'",
+        )
+        _ensure_column(conn, "appointments", "reminded_at", "reminded_at TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "appointments", "confirmed_at", "confirmed_at TEXT NOT NULL DEFAULT ''")
         if seed:
             _seed_defaults(conn)
 

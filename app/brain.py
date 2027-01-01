@@ -19,6 +19,7 @@ from app.tools import (
     book_appointment,
     cancel_appointment,
     check_availability,
+    confirm_appointment,
     escalate_to_human,
     get_caller_context,
     lookup_appointments,
@@ -448,11 +449,40 @@ def detect_intent(
         return "reschedule"
 
     if (
-        re.search(r"(?:查(?:一下|下|询)?|确认(?:一下)?|看看)(?:我|名下)?(?:的)?预约", text)
+        re.search(r"(?:查(?:一下|下|询)?|确认(?:一下)?|看看)(?:我|名下)?(?:的)?预约(?:是几点|时间|是什么时候|详情)", text)
+        or re.search(r"(?:查(?:一下|下|询)?|看看)(?:我|名下)?(?:的)?预约", text)
         or any(k in text for k in ("我约的是几点", "我预约的是几点", "我约了几点", "预约了什么时候", "预约的是什么时候", "我有预约吗", "名下预约"))
-        or any(k in lower for k in ("check my appointment", "when is my appointment", "confirm my appointment", "lookup appointment", "find my appointment"))
-        or (has_apt_id and not any(k in text for k in ("预约", "约", "改", "取消")) and "book" not in lower)
+        or any(k in lower for k in ("check my appointment", "when is my appointment", "lookup appointment", "find my appointment"))
     ):
+        return "lookup_appointment"
+
+    is_explicit_confirm = (
+        any(
+            k in text
+            for k in (
+                "确认我的预约",
+                "确认预约",
+                "确认到店",
+                "确认准时",
+                "准时到",
+                "按时到",
+                "我会到",
+                "一定到",
+                "确认明天",
+                "确认后天",
+                "确认今天",
+                "确认参加",
+                "收到提醒",
+            )
+        )
+        or bool(re.search(r"^(?:我)?确认(?:了|下|一下)?$", text.strip(" ，。,.!！")))
+        or bool(re.search(r"(?:APT-[A-Z0-9]+).{0,6}确认|确认.{0,6}(?:APT-[A-Z0-9]+)", text, re.IGNORECASE))
+        or any(k in lower for k in ("confirm my appointment", "i confirm", "confirm appointment", "i'll be there", "will be there", "yes confirm"))
+    )
+    if is_explicit_confirm and not any(k in text for k in ("几点", "什么时候", "改期", "改到", "取消")):
+        return "confirm"
+
+    if has_apt_id and not any(k in text for k in ("预约", "约", "改", "取消", "确认")) and "book" not in lower and "confirm" not in lower:
         return "lookup_appointment"
 
     if any(
@@ -483,7 +513,7 @@ def detect_intent(
     ):
         return "book"
 
-    if current_intent in ("book", "reschedule", "cancel", "waitlist", "lookup_ticket", "lookup_appointment"):
+    if current_intent in ("book", "reschedule", "cancel", "confirm", "waitlist", "lookup_ticket", "lookup_appointment"):
         return current_intent
 
     return "fallback"
@@ -756,6 +786,7 @@ class DialogueBrain:
                 "book",
                 "reschedule",
                 "cancel",
+                "confirm",
                 "lookup_ticket",
                 "lookup_appointment",
                 "waitlist",
@@ -790,8 +821,14 @@ class DialogueBrain:
         if len(found_services) >= 2 and intent in ("book", "waitlist"):
             found_service, found_combo_duration = resolve_combo_service(settings, found_services)
 
-        # If we specifically asked for customer_name or appointment_id on the prior turn, accept short bare-name answer
+        # Accept bare confirmation after a reminder or lookup prompt
         awaiting = cur_state.get("awaiting_slot")
+        if awaiting == "confirm_choice" and intent == "fallback":
+            bare = utterance.strip(" ，。,.!！").lower()
+            if bare in ("好的", "好", "确认", "没问题", "好的确认", "准时到", "ok", "yes", "confirm"):
+                intent = "confirm"
+
+        # If we specifically asked for customer_name or appointment_id on the prior turn, accept short bare-name answer
         if (
             awaiting in ("customer_name", "appointment_id")
             and intent == prev_intent
@@ -987,8 +1024,10 @@ class DialogueBrain:
                         slots["time"] = a["start_at"][11:16]
                         reply = (
                             f"为您查到预约 {a['id']}：{a['start_at']} 的{a['service']}（时长{a['duration_min']}分钟，"
-                            f"状态：{a['status']}）。如需改期或取消请直接告诉我。"
+                            f"状态：{a['status']}）。如需确认到店、改期或取消请直接告诉我。"
                         )
+                        if a.get("confirmation_status") != "confirmed" and a.get("status") in ("booked", "rescheduled"):
+                            cur_state["awaiting_slot"] = "confirm_choice"
                     else:
                         summary = "；".join(f"{a['id']}({a['start_at']} {a['service']})" for a in appts[:3])
                         reply = f"为您查到 {len(appts)} 条有效预约：{summary}。如需改期或取消，请说明具体单号或服务项目。"
@@ -1041,6 +1080,49 @@ class DialogueBrain:
                     )
                     cur_state["awaiting_slot"] = "ticket_id"
                     reply = f"未查到相关工单（{exc.message}），请确认工单号如 TK-1001，或说“转人工”由客服协助。"
+
+        elif intent == "confirm":
+            try:
+                confirmed = confirm_appointment(
+                    conn,
+                    appointment_id=slots.get("appointment_id"),
+                    customer_name=slots.get("customer_name"),
+                    phone=slots.get("phone"),
+                    date_hint=found_date,
+                    service_hint=found_service,
+                    disambiguate=True,
+                    idempotency_key=f"{call_id}:turn:{turn_index}:confirm",
+                )
+                slots["appointment_id"] = confirmed["id"]
+                slots["service"] = confirmed["service"]
+                slots["date"] = confirmed["start_at"][:10]
+                slots["time"] = confirmed["start_at"][11:16]
+                tool_calls.append(
+                    {
+                        "tool": "confirm_appointment",
+                        "args": {"appointment_id": confirmed["id"]},
+                        "result": confirmed,
+                        "status": "ok",
+                    }
+                )
+                reply = templates.get(
+                    "confirm_confirmed",
+                    "好的，已为您确认预约 {appointment_id}：{start_at} 的{service}（时长{duration_min}分钟）。我们届时准时为您保留时段，期待您的光临！",
+                ).format(appointment_id=confirmed["id"], **confirmed)
+                cur_state["completed"] = True
+            except APIError as exc:
+                tool_calls.append(
+                    {"tool": "confirm_appointment", "args": {}, "error": exc.message, "status": "error"}
+                )
+                if exc.code == "AMBIGUOUS_APPOINTMENT":
+                    cur_state["awaiting_slot"] = "appointment_id"
+                    reply = exc.message
+                elif exc.code in ("APPOINTMENT_CANCELLED", "APPOINTMENT_DONE"):
+                    cur_state["awaiting_slot"] = None
+                    reply = f"{exc.message} 如需重新预约，请告诉我日期、时间与服务项目。"
+                else:
+                    cur_state["awaiting_slot"] = "appointment_id"
+                    reply = "未找到待确认的有效预约，请提供预约单号（如 APT-XXXX）、姓名或手机号。"
 
         elif intent == "cancel":
             try:

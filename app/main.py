@@ -21,6 +21,7 @@ from app.models import (
     APIError,
     AppointmentCreateRequest,
     AppointmentPatchRequest,
+    AppointmentRemindBatchRequest,
     BlackoutCreateRequest,
     InterveneRequest,
     OutboundCallRequest,
@@ -38,15 +39,19 @@ from app.tools import (
     _has_conflict,
     _parse_hhmm,
     _row_to_appointment,
+    VALID_CONFIRMATION_STATUSES,
     add_to_waitlist,
     book_appointment,
     cancel_appointment,
     cancel_waitlist_entry,
     check_availability,
+    confirm_appointment,
     create_blackout,
     delete_blackout,
     get_caller_context,
+    get_confirmation_summary,
     list_blackouts,
+    list_unconfirmed_for_reminder,
     list_waitlist,
     lookup_ticket,
     normalize_start_at,
@@ -427,10 +432,128 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         with db_session(cfg.db_path) as conn:
             return check_availability(conn, date_str=date, service=service, duration_min=duration_min)
 
+    @application.get("/api/appointments/confirmation-summary")
+    async def appointment_confirmation_summary(date: str = Query(..., description="YYYY-MM-DD")) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            return get_confirmation_summary(conn, target_date=date)
+
+    @application.post("/api/appointments/remind-unconfirmed")
+    async def remind_unconfirmed_appointments(payload: AppointmentRemindBatchRequest) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            plan = list_unconfirmed_for_reminder(
+                conn,
+                target_date=payload.date,
+                include_reminded=payload.include_reminded,
+            )
+        calls: list[dict[str, Any]] = []
+        for target in plan["eligible"]:
+            out = await dispatch_outbound_call(
+                cfg,
+                to_number=target["phone"],
+                purpose="appointment_reminder",
+                appointment_id=target["id"],
+            )
+            calls.append(
+                {
+                    "appointment_id": target["id"],
+                    "customer_name": target["customer_name"],
+                    "call_id": out["call_id"],
+                    "status": out["status"],
+                    "to_masked": out["to_masked"],
+                    "confirmation_status": out.get("confirmation_status", "reminded"),
+                }
+            )
+        if calls:
+            hub.publish_event(
+                {
+                    "type": "appointment_reminded",
+                    "date": plan["date"],
+                    "count": len(calls),
+                    "ts": utc_now_iso(),
+                }
+            )
+        return {
+            "date": plan["date"],
+            "sent_count": len(calls),
+            "skipped_confirmed": plan["skipped_confirmed"],
+            "skipped_already_reminded": plan["skipped_already_reminded"],
+            "skipped_no_phone": plan["skipped_no_phone"],
+            "skipped_blackout": plan["skipped_blackout"],
+            "blackout_items": plan["blackout_items"],
+            "calls": calls,
+        }
+
+    @application.post("/api/appointments/{appointment_id}/confirm")
+    async def confirm_single_appointment(appointment_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            try:
+                confirmed = confirm_appointment(conn, appointment_id=appointment_id)
+            except APIError as exc:
+                if exc.code == "APPOINTMENT_NOT_FOUND" and not _is_valid_resource_id("appointment", appointment_id):
+                    raise APIError("INVALID_APPOINTMENT_ID", f"预约单号格式无效: {appointment_id}", 400) from exc
+                raise
+        hub.publish_event(
+            {
+                "type": "appointment_confirmed",
+                "appointment_id": confirmed["id"],
+                "ts": utc_now_iso(),
+            }
+        )
+        return confirmed
+
+    @application.post("/api/appointments/{appointment_id}/remind")
+    async def remind_single_appointment(appointment_id: str) -> dict[str, Any]:
+        with db_session(cfg.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM appointments WHERE UPPER(id) = UPPER(?)",
+                (appointment_id.strip(),),
+            ).fetchone()
+            if not row:
+                if not _is_valid_resource_id("appointment", appointment_id):
+                    raise APIError("INVALID_APPOINTMENT_ID", f"预约单号格式无效: {appointment_id}", 400)
+                raise APIError("APPOINTMENT_NOT_FOUND", f"未找到预约 {appointment_id}", 404)
+            if row["status"] == "cancelled":
+                raise APIError("APPOINTMENT_CANCELLED", f"预约 {row['id']} 已取消，无法发送提醒", 409)
+            if row["status"] == "done":
+                raise APIError("APPOINTMENT_DONE", f"预约 {row['id']} 已完成，无需发送提醒", 409)
+            target_phone = str(row["phone"] or "").strip()
+            if not target_phone:
+                raise APIError("MISSING_PHONE", f"预约 {row['id']} 未留联系电话，无法发起提醒外呼", 400)
+            st = normalize_start_at(row["start_at"])
+            blk = _find_blackout_conflict(
+                _fetch_day_blackouts(conn, st.date().isoformat()),
+                st,
+                int(row["duration_min"]),
+                row["service"],
+            )
+            if blk:
+                raise APIError(
+                    "SLOT_BLACKED_OUT",
+                    f"该预约与停接窗口「{blk['reason']}」重叠，请先通知客户改期而非发送常规到店提醒",
+                    409,
+                )
+            appt_id_canon = row["id"]
+        out = await dispatch_outbound_call(
+            cfg,
+            to_number=target_phone,
+            purpose="appointment_reminder",
+            appointment_id=appt_id_canon,
+        )
+        hub.publish_event(
+            {
+                "type": "appointment_reminded",
+                "appointment_id": appt_id_canon,
+                "count": 1,
+                "ts": utc_now_iso(),
+            }
+        )
+        return out
+
     @application.get("/api/appointments")
     async def list_appointments(
         date: Optional[str] = Query(default=None),
         status: Optional[str] = Query(default=None),
+        confirmation_status: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         where: list[str] = []
         params: list[Any] = []
@@ -440,6 +563,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if status and status.strip():
             where.append("status = ?")
             params.append(status.strip())
+        if confirmation_status and confirmation_status.strip():
+            where.append("confirmation_status = ?")
+            params.append(confirmation_status.strip())
         clause = f"WHERE {' AND '.join(where)}" if where else ""
 
         with db_session(cfg.db_path) as conn:
@@ -469,6 +595,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         valid_statuses = {"booked", "rescheduled", "cancelled", "done"}
         if payload.status is not None and payload.status not in valid_statuses:
             raise APIError("INVALID_STATUS", f"不支持的状态: {payload.status}", 400)
+        if payload.confirmation_status is not None and payload.confirmation_status not in VALID_CONFIRMATION_STATUSES:
+            raise APIError("INVALID_CONFIRMATION_STATUS", f"不支持的确认状态: {payload.confirmation_status}", 400)
 
         with db_session(cfg.db_path) as conn:
             row = conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
@@ -535,11 +663,36 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     raise APIError("SLOT_CONFLICT", f"时段冲突，已被 {conflict_id} 占用", 409)
 
             now_iso = utc_now_iso()
+            existing_conf = row["confirmation_status"] if "confirmation_status" in row.keys() else "unconfirmed"
+            existing_reminded = row["reminded_at"] if "reminded_at" in row.keys() else ""
+            existing_confirmed = row["confirmed_at"] if "confirmed_at" in row.keys() else ""
+
+            time_moved = row["start_at"] != new_start_str
+            if payload.confirmation_status is not None:
+                new_conf_status = payload.confirmation_status
+                new_reminded_at = existing_reminded or (now_iso if new_conf_status == "reminded" else "")
+                new_confirmed_at = existing_confirmed or (now_iso if new_conf_status == "confirmed" else "")
+                if new_conf_status != "confirmed":
+                    new_confirmed_at = ""
+            elif new_status == "cancelled":
+                new_conf_status = "unconfirmed"
+                new_reminded_at = existing_reminded
+                new_confirmed_at = ""
+            elif time_moved:
+                new_conf_status = "unconfirmed"
+                new_reminded_at = ""
+                new_confirmed_at = ""
+            else:
+                new_conf_status = existing_conf
+                new_reminded_at = existing_reminded
+                new_confirmed_at = existing_confirmed
+
             conn.execute(
                 """
                 UPDATE appointments
                 SET customer_name = ?, phone = ?, service = ?, start_at = ?,
-                    duration_min = ?, status = ?, notes = ?, updated_at = ?
+                    duration_min = ?, status = ?, confirmation_status = ?,
+                    reminded_at = ?, confirmed_at = ?, notes = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -549,6 +702,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     new_start_str,
                     new_duration,
                     new_status,
+                    new_conf_status,
+                    new_reminded_at,
+                    new_confirmed_at,
                     payload.notes.strip() if payload.notes is not None else row["notes"],
                     now_iso,
                     appointment_id,

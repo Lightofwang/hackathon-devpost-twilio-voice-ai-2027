@@ -478,6 +478,77 @@ class TestDialogueBrain(unittest.TestCase):
             self.assertIn("全天盘点检修", a1["reply"])
             self.assertIn("最近可约日期", a1["reply"])
 
+    def test_confirm_intent_disambiguation_and_lookup_non_regression(self) -> None:
+        day_after = (date.today() + timedelta(days=2)).isoformat()
+        with db_session(self.db_path) as conn:
+            # 1. Lookup phrasing ("确认一下我约的是几点") MUST stay lookup_appointment and NOT confirm
+            self.assertEqual(detect_intent("确认一下我约的是几点"), "lookup_appointment")
+            self.assertEqual(detect_intent("确认我的预约 APT-DEMO02"), "confirm")
+            self.assertEqual(detect_intent("Confirm my appointment APT-DEMO02"), "confirm")
+            self.assertEqual(detect_intent("没问题，明天准时到"), "confirm")
+
+            ensure_call_record(conn, "CALL-CFM-LK", "周明远", "***4321", "inbound", "local")
+            lk = self.brain.process_turn(
+                conn,
+                "CALL-CFM-LK",
+                "确认一下我约的是几点",
+                state={},
+                caller_name="周明远",
+                caller_phone="13800004321",
+                turn_index=1,
+            )
+            self.assertEqual(lk["intent"], "lookup_appointment")
+            row_after_lk = conn.execute("SELECT confirmation_status FROM appointments WHERE id = 'APT-DEMO02'").fetchone()
+            self.assertEqual(row_after_lk["confirmation_status"], "unconfirmed")
+
+            # Short affirmative right after lookup prompt confirms APT-DEMO02
+            cfm_follow = self.brain.process_turn(
+                conn,
+                "CALL-CFM-LK",
+                "好的确认",
+                state=lk["state"],
+                caller_name="周明远",
+                caller_phone="13800004321",
+                turn_index=2,
+            )
+            self.assertEqual(cfm_follow["intent"], "confirm")
+            self.assertTrue(cfm_follow["state"]["completed"])
+            row_after_cfm = conn.execute("SELECT confirmation_status FROM appointments WHERE id = 'APT-DEMO02'").fetchone()
+            self.assertEqual(row_after_cfm["confirmation_status"], "confirmed")
+
+            # 2. Ambiguous multi-appointment confirmation asks disambiguation then confirms chosen service
+            from app.tools import book_appointment
+
+            a1 = book_appointment(conn, "双单客", "13988887777", "剪发造型", f"{day_after}T10:00")
+            a2 = book_appointment(conn, "双单客", "13988887777", "深度洗护", f"{day_after}T14:00")
+            ensure_call_record(conn, "CALL-CFM-AMB", "双单客", "***7777", "inbound", "local")
+            r1 = self.brain.process_turn(
+                conn,
+                "CALL-CFM-AMB",
+                "确认我的预约",
+                state={},
+                caller_name="双单客",
+                caller_phone="13988887777",
+                turn_index=1,
+            )
+            self.assertFalse(r1["state"]["completed"])
+            self.assertIn("多个有效预约", r1["reply"])
+
+            r2 = self.brain.process_turn(
+                conn,
+                "CALL-CFM-AMB",
+                "深度洗护",
+                state=r1["state"],
+                caller_name="双单客",
+                caller_phone="13988887777",
+                turn_index=2,
+            )
+            self.assertTrue(r2["state"]["completed"])
+            s1 = conn.execute("SELECT confirmation_status FROM appointments WHERE id = ?", (a1["id"],)).fetchone()[0]
+            s2 = conn.execute("SELECT confirmation_status FROM appointments WHERE id = ?", (a2["id"],)).fetchone()[0]
+            self.assertEqual(s1, "unconfirmed")
+            self.assertEqual(s2, "confirmed")
+
 
 if __name__ == "__main__":
     unittest.main()

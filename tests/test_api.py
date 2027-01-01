@@ -577,6 +577,132 @@ class TestCallDeskAPI(unittest.TestCase):
             next(s for s in avail["slots"] if s["start_at"] == f"{tomorrow}T11:30")["available"]
         )
 
+    def test_confirm_rest_batch_remind_privacy_and_ws_reminder_dtmf(self) -> None:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+        # Invalid vs missing IDs
+        self.assertEqual(self.client.post("/api/appointments/bad-id/confirm").status_code, 400)
+        self.assertEqual(self.client.post("/api/appointments/APT-9999/confirm").status_code, 404)
+        self.assertEqual(self.client.post("/api/appointments/bad-id/remind").status_code, 400)
+        self.assertEqual(self.client.post("/api/appointments/APT-9999/remind").status_code, 404)
+        self.assertEqual(
+            self.client.patch("/api/appointments/APT-DEMO02", json={"confirmation_status": "bogus"}).status_code,
+            400,
+        )
+
+        # Create additional appointments: one missing phone, one covered by blackout
+        a_no_phone = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "无号客户",
+                "phone": "",
+                "service": "剪发造型",
+                "start_at": f"{tomorrow}T09:30",
+            },
+        ).json()
+        a_blk = self.client.post(
+            "/api/appointments",
+            json={
+                "customer_name": "停接客户",
+                "phone": "13700008899",
+                "service": "剪发造型",
+                "start_at": f"{tomorrow}T15:30",
+            },
+        ).json()
+        self.client.post(
+            "/api/blackouts",
+            json={
+                "block_date": tomorrow,
+                "start_time": "15:00",
+                "end_time": "16:30",
+                "reason": "临时消毒",
+            },
+        )
+
+        # Single remind on blackout-impacted booking MUST be blocked (409)
+        blk_rem = self.client.post(f"/api/appointments/{a_blk['id']}/remind")
+        self.assertEqual(blk_rem.status_code, 409)
+        self.assertEqual(blk_rem.json()["error"]["code"], "SLOT_BLACKED_OUT")
+
+        # Single remind on no-phone booking fails with 400 MISSING_PHONE
+        np_rem = self.client.post(f"/api/appointments/{a_no_phone['id']}/remind")
+        self.assertEqual(np_rem.status_code, 400)
+        self.assertEqual(np_rem.json()["error"]["code"], "MISSING_PHONE")
+
+        # Batch remind skips no-phone and blackout, reminds APT-DEMO02 server-side with masked output
+        batch = self.client.post("/api/appointments/remind-unconfirmed", json={"date": tomorrow})
+        self.assertEqual(batch.status_code, 200)
+        b_data = batch.json()
+        self.assertEqual(b_data["sent_count"], 1)
+        self.assertEqual(b_data["skipped_no_phone"], 1)
+        self.assertEqual(b_data["skipped_blackout"], 1)
+        self.assertEqual(b_data["calls"][0]["appointment_id"], "APT-DEMO02")
+        self.assertEqual(b_data["calls"][0]["to_masked"], "***4321")
+        self.assertEqual(b_data["calls"][0]["confirmation_status"], "reminded")
+        self.assertNotIn("13800004321", str(b_data))
+
+        # Second batch call skips already-reminded by default
+        batch_dup = self.client.post("/api/appointments/remind-unconfirmed", json={"date": tomorrow})
+        self.assertEqual(batch_dup.json()["sent_count"], 0)
+        self.assertEqual(batch_dup.json()["skipped_already_reminded"], 1)
+
+        # Confirmation summary reflects live counts
+        summary = self.client.get(f"/api/appointments/confirmation-summary?date={tomorrow}").json()
+        self.assertEqual(summary["total_active"], 3)
+        self.assertEqual(summary["reminded"], 1)
+        self.assertEqual(summary["unconfirmed"], 2)
+        self.assertEqual(summary["blackout_impacted"], 1)
+        self.assertEqual(summary["missing_phone"], 1)
+
+        # WS ConversationRelay outbound reminder mode: DTMF '1' confirms APT-DEMO02 directly
+        with self.client.websocket_connect("/ws/relay") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "callSid": "CA1234567890",
+                    "from": "+8613800004321",
+                    "customParameters": {
+                        "purpose": "appointment_reminder",
+                        "appointmentId": "APT-DEMO02",
+                    },
+                }
+            )
+            ws.send_json({"type": "dtmf", "digit": "1"})
+            resp = ws.receive_json()
+            self.assertEqual(resp["type"], "text")
+            self.assertIn("确认", resp["token"])
+            self.assertIn("APT-DEMO02", resp["token"])
+
+        appts_cfm = self.client.get(f"/api/appointments?date={tomorrow}&confirmation_status=confirmed").json()
+        self.assertEqual([a["id"] for a in appts_cfm["items"]], ["APT-DEMO02"])
+
+        # WS reminder mode: DTMF '2' flags reschedule_requested on APT-DEMO02
+        with self.client.websocket_connect("/ws/relay") as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "callSid": "CA0987654321",
+                    "from": "+8613800004321",
+                    "customParameters": {
+                        "purpose": "appointment_reminder",
+                        "appointmentId": "APT-DEMO02",
+                    },
+                }
+            )
+            ws.send_json({"type": "dtmf", "digit": "2"})
+            resp2 = ws.receive_json()
+            self.assertEqual(resp2["type"], "text")
+            self.assertIn("改", resp2["token"])
+
+        after_dtmf2 = self.client.get(f"/api/appointments?date={tomorrow}").json()["items"]
+        demo02 = next(a for a in after_dtmf2 if a["id"] == "APT-DEMO02")
+        self.assertEqual(demo02["confirmation_status"], "reschedule_requested")
+
+        # Manual REST confirm restores confirmed status
+        cfm_rest = self.client.post("/api/appointments/APT-DEMO02/confirm")
+        self.assertEqual(cfm_rest.status_code, 200)
+        self.assertEqual(cfm_rest.json()["confirmation_status"], "confirmed")
+
 
 if __name__ == "__main__":
     unittest.main()
