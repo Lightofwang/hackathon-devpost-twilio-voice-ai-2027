@@ -239,6 +239,10 @@ textarea:focus-visible {
   min-width: 0;
 }
 
+.hero-phrase {
+  display: inline-block;
+}
+
 /* View 1: Overview (Landing / Story) */
 .overview-shell {
   max-width: 1200px;
@@ -1062,6 +1066,11 @@ textarea:focus-visible {
   color: var(--red);
 }
 
+.pill-info {
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+
 .state-block {
   margin-bottom: 14px;
 }
@@ -1192,6 +1201,77 @@ textarea:focus-visible {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
   gap: 16px;
   align-items: stretch;
+}
+
+.confirm-funnel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+}
+
+.confirm-funnel-metrics {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.funnel-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-right: 20px;
+  border-right: 1px solid var(--border);
+}
+
+.funnel-item:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+
+.funnel-label {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.funnel-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.funnel-val.blue {
+  color: var(--blue);
+}
+
+.funnel-val.green {
+  color: var(--green);
+}
+
+.funnel-val.amber {
+  color: var(--amber);
+}
+
+.confirm-funnel-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.appt-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  vertical-align: middle;
 }
 
 .slots-board {
@@ -1710,6 +1790,32 @@ textarea:focus-visible {
   .blackout-form-row,
   .waitlist-list {
     grid-template-columns: 1fr;
+  }
+  .confirm-funnel {
+    align-items: stretch;
+  }
+  .confirm-funnel-metrics {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .funnel-item:last-child {
+    grid-column: 1 / -1;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+  }
+  .confirm-funnel-actions {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .funnel-item {
+    border-right: none;
+    padding-right: 0;
+    justify-content: space-between;
+    padding: 6px 10px;
+    background: var(--surface-alt);
+    border-radius: 8px;
+    border: 1px solid var(--border);
   }
   .ledger-cell {
     border-right: none;

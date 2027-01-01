@@ -23,7 +23,7 @@
       </button>
 
       <nav class="nav-tabs" aria-label="主导航">
-        <button type="button" class="nav-btn active" data-view="overview">
+        <button type="button" class="nav-btn" data-view="overview">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
           <span>概览</span>
         </button>
@@ -54,7 +54,7 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <!-- View 1: 概览 (Landing / Story) -->
-    <main id="view-overview" class="view active">
+    <main id="view-overview" class="view">
       <div class="overview-shell">
         <section class="hero-split">
           <div class="hero-copy">
@@ -62,9 +62,9 @@
               <span class="eyebrow-dot" aria-hidden="true"></span>
               Twilio Voice AI · 门店预约与工单调度
             </span>
-            <h1 class="hero-title">每一通预约来电，<br class="hero-br" />AI 接听校验，店主随时接管</h1>
+            <h1 class="hero-title">每一通预约来电，<br class="hero-br" /><span class="hero-phrase">AI 接听校验，</span><span class="hero-phrase">店主随时接管</span></h1>
             <p class="hero-desc">
-              面向诊所、理发与维修门店的零密钥语音智能体工作台。实时解析中英文预约、连做组合、改期取消与工单查询；冲突或停接时先说明原因并引导候补，必要时一键暂停 AI 真人接管。
+              面向诊所、理发与维修门店的零密钥语音智能体工作台。实时解析中英文预约、连做组合、改期取消与到店确认；遇冲突停接先说明原因并引导候补，必要时一键暂停 AI 真人接管。
             </p>
             <div class="hero-actions">
               <button type="button" class="btn btn-primary btn-lg" data-nav-target="call-desk">
@@ -139,7 +139,7 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
                 <span>支持随时人工接管 / 一键恢复 AI</span>
               </span>
-              <span class="mono-dim">FSM · 0.84 ms</span>
+              <span class="mono-dim">FSM · 0.889 ms</span>
             </div>
           </aside>
         </section>
@@ -160,7 +160,7 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
             </div>
             <h3>状态机与业务工具</h3>
-            <p>默认零密钥规则大脑驱动 SQLite 工具链：临时停接与冲突预检、连做时长累加、候补回补队列、多预约消歧与幂等去重。</p>
+            <p>默认零密钥规则大脑驱动 SQLite 工具链：停接预检、到店确认与 DTMF 提醒、连做时长、候补回补队列与幂等去重。</p>
           </div>
 
           <div class="workflow-step">
@@ -177,21 +177,21 @@
           <div class="evidence-head">
             <div>
               <h2>受控实验实测对比</h2>
-              <p>基于 <code>experiment.py</code> 74 个隔离 SQLite 场景（零付费密钥本地模式），对比无状态与单轮校验基线。</p>
+              <p>基于 <code>experiment.py</code> 86 个隔离 SQLite 场景（零付费密钥本地模式），对比无状态与单轮校验基线。</p>
             </div>
-            <span class="badge badge-neutral">74 场景 · 可复现</span>
+            <span class="badge badge-neutral">86 场景 · 可复现</span>
           </div>
 
           <div class="ledger-grid">
             <div class="ledger-cell">
               <span class="ledger-label">端到端任务完成率</span>
-              <strong class="ledger-value accent">93.2%</strong>
-              <span class="ledger-sub">69/74 · 单轮校验 40.5% · 无状态 29.7%</span>
+              <strong class="ledger-value accent">94.2%</strong>
+              <span class="ledger-sub">81/86 · 单轮校验 40.7% · 无状态 25.6%</span>
             </div>
             <div class="ledger-cell">
-              <span class="ledger-label">停接与预校验准确率</span>
+              <span class="ledger-label">到店确认与提醒准确率</span>
               <strong class="ledger-value">100.0%</strong>
-              <span class="ledger-sub">12/12 · 封锁/影响/预判（基线 25.0%）</span>
+              <span class="ledger-sub">12/12 · 核验/重置/防误发（基线 41.7%）</span>
             </div>
             <div class="ledger-cell">
               <span class="ledger-label">冲突与 PII 泄露</span>
@@ -201,7 +201,7 @@
             <div class="ledger-cell">
               <span class="ledger-label">外部费用 / P99 延迟</span>
               <strong class="ledger-value">$0.00</strong>
-              <span class="ledger-sub">均值 0.84 · P95 1.272 · P99 1.733 ms</span>
+              <span class="ledger-sub">均值 0.889 · P95 1.398 · P99 1.764 ms</span>
             </div>
           </div>
 
@@ -258,6 +258,7 @@
                 <button type="button" class="chip" data-utterance="那帮我登记候补吧">登记候补(冲突后)</button>
                 <button type="button" class="chip" data-utterance="我想把剪发和深度洗护连着一起做，后天下午两点">连做(剪发+洗护)</button>
                 <button type="button" class="chip" data-utterance="帮我查一下我的预约">查我的预约</button>
+                <button type="button" class="chip" data-utterance="确认我的预约">确认到店</button>
                 <button type="button" class="chip" data-utterance="先帮我取消APT-DEMO01再顺便约明天下午五点洗头">复合指令(取消+新约)</button>
                 <button type="button" class="chip" data-utterance="查一下我的工单 TK-1001">查工单 TK-1001</button>
                 <button type="button" class="chip chip-warn" data-utterance="我要转人工客服">转人工</button>
@@ -380,6 +381,16 @@
           <button type="button" id="calRefreshBtn" class="btn btn-sm btn-primary">刷新空档</button>
         </div>
         <div class="toolbar-group">
+          <label class="inline-field">
+            <span>确认状态</span>
+            <select id="calConfirmFilter">
+              <option value="">全部</option>
+              <option value="unconfirmed">待提醒</option>
+              <option value="reminded">已提醒</option>
+              <option value="confirmed">已确认</option>
+              <option value="reschedule_requested">待改期</option>
+            </select>
+          </label>
           <label class="inline-checkbox">
             <input id="calShowAllDates" type="checkbox" />
             <span>显示全部日期预约</span>
@@ -387,13 +398,42 @@
         </div>
       </div>
 
+      <section class="card confirm-funnel" id="confirmationFunnel" aria-label="当日到店确认进度与批量提醒">
+        <div class="confirm-funnel-metrics">
+          <div class="funnel-item">
+            <span class="funnel-label">待提醒</span>
+            <strong class="funnel-val" id="cfmUnconfirmedCount">0</strong>
+          </div>
+          <div class="funnel-item">
+            <span class="funnel-label">已提醒</span>
+            <strong class="funnel-val blue" id="cfmRemindedCount">0</strong>
+          </div>
+          <div class="funnel-item">
+            <span class="funnel-label">已确认到店</span>
+            <strong class="funnel-val green" id="cfmConfirmedCount">0</strong>
+          </div>
+          <div class="funnel-item">
+            <span class="funnel-label">待改期</span>
+            <strong class="funnel-val amber" id="cfmReschedCount">0</strong>
+          </div>
+          <div class="funnel-item">
+            <span class="funnel-label">停接拦截</span>
+            <strong class="funnel-val amber" id="cfmBlackoutCount">0</strong>
+          </div>
+        </div>
+        <div class="confirm-funnel-actions">
+          <span class="hint-text" id="cfmHintText">自动跳过已确认、无号码与停接冲突预约（全程脱敏）</span>
+          <button type="button" id="batchRemindBtn" class="btn btn-sm btn-primary">批量提醒未确认</button>
+        </div>
+      </section>
+
       <div class="calendar-grid">
         <section class="card slots-card">
           <div class="card-header">
             <h2>当日空档时段</h2>
             <span class="hint-text">点击绿色空档填入右侧表单</span>
           </div>
-          <div id="slotsBoard" class="slots-board"></div>
+          <div id="slotsBoard" class="slots-board"><div class="muted">正在加载当日空档...</div></div>
           <div id="slotsLegend" class="slots-legend">
             <span class="legend-item"><span class="legend-swatch open" aria-hidden="true"></span>空闲 <strong id="slotCountOpen">0</strong></span>
             <span class="legend-item"><span class="legend-swatch busy" aria-hidden="true"></span>已占 <strong id="slotCountBooked">0</strong></span>
@@ -559,6 +599,7 @@
               <select id="logOutcomeFilter">
                 <option value="">全部</option>
                 <option value="booked">已预约 (booked)</option>
+                <option value="confirmed">已确认到店 (confirmed)</option>
                 <option value="rescheduled">已改期 (rescheduled)</option>
                 <option value="cancelled">已取消 (cancelled)</option>
                 <option value="waitlist_joined">候补登记 (waitlist_joined)</option>
@@ -711,6 +752,10 @@
             <label class="field">
               <span>取消确认 (cancel_confirmed)</span>
               <textarea id="tplCancel" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>确认到店 (confirm_confirmed)</span>
+              <textarea id="tplConfirm" rows="2"></textarea>
             </label>
             <label class="field">
               <span>候补登记确认 (waitlist_confirmed)</span>

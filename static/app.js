@@ -194,7 +194,7 @@
             if ($("view-calendar").classList.contains("active")) loadWaitlist();
           } else if (data.type === "waitlist_joined" || data.type === "waitlist_promoted") {
             if ($("view-calendar").classList.contains("active")) loadWaitlist();
-          } else if (data.type === "blackout_created" || data.type === "blackout_deleted") {
+          } else if (data.type === "blackout_created" || data.type === "blackout_deleted" || data.type === "appointment_confirmed" || data.type === "appointment_reminded") {
             if ($("view-calendar").classList.contains("active")) loadCalendar();
           } else if (data.type === "turn" && data.call_id === state.activeCallId && data.taken_over) {
             renderCallerContext(data.caller_context);
@@ -281,6 +281,7 @@
       book: "预约 (book)",
       reschedule: "改期 (reschedule)",
       cancel: "取消 (cancel)",
+      confirm: "到店确认 (confirm)",
       waitlist: "候补登记 (waitlist)",
       lookup_appointment: "预约查询 (lookup_appointment)",
       lookup_ticket: "工单查询 (lookup_ticket)",
@@ -487,12 +488,26 @@
     const serviceVal = $("calServiceSelect").value;
 
     const showAll = $("calShowAllDates").checked;
-    const [avail, appts] = await Promise.all([
+    const confirmFilter = $("calConfirmFilter").value;
+    const apptParams = new URLSearchParams();
+    if (!showAll) apptParams.set("date", dateVal);
+    if (confirmFilter) apptParams.set("confirmation_status", confirmFilter);
+    const apptQs = apptParams.toString();
+
+    const [avail, appts, cfmSum] = await Promise.all([
       api(`/api/availability?date=${encodeURIComponent(dateVal)}&service=${encodeURIComponent(serviceVal)}`),
-      api(showAll ? "/api/appointments" : `/api/appointments?date=${encodeURIComponent(dateVal)}`),
+      api(`/api/appointments${apptQs ? "?" + apptQs : ""}`),
+      api(`/api/appointments/confirmation-summary?date=${encodeURIComponent(dateVal)}`),
       loadWaitlist(),
       loadBlackouts(),
     ]);
+
+    $("cfmUnconfirmedCount").textContent = String(cfmSum.unconfirmed ?? 0);
+    $("cfmRemindedCount").textContent = String(cfmSum.reminded ?? 0);
+    $("cfmConfirmedCount").textContent = String(cfmSum.confirmed ?? 0);
+    $("cfmReschedCount").textContent = String(cfmSum.reschedule_requested ?? 0);
+    $("cfmBlackoutCount").textContent = String(cfmSum.blackout_impacted ?? 0);
+    $("cfmHintText").textContent = `${cfmSum.date} 共 ${cfmSum.total_active ?? 0} 个有效预约 · 自动跳过已确认、无号码与停接冲突`;
     const board = $("slotsBoard");
     const openCnt = avail.slots.filter((s) => s.available).length;
     const bookedCnt = avail.slots.filter((s) => !s.available && s.reason === "booked").length;
@@ -557,32 +572,58 @@
     $("apptCountLabel").textContent = `${appts.items.length} 条`;
     const list = $("appointmentsList");
     if (!appts.items.length) {
-      list.innerHTML = '<div class="muted">暂无预约记录</div>';
+      list.innerHTML = '<div class="muted">暂无匹配的预约记录</div>';
       return;
     }
+    const cfmMeta = {
+      unconfirmed: ["pill-idle", "待提醒"],
+      reminded: ["pill-info", "已提醒"],
+      confirmed: ["pill-ok", "已确认"],
+      reschedule_requested: ["pill-warn", "待改期"],
+    };
     list.innerHTML = appts.items
-      .map(
-        (a) => `
+      .map((a) => {
+        const [cfmCls, cfmLabel] = cfmMeta[a.confirmation_status] || ["pill-idle", "待提醒"];
+        const isActive = a.status !== "cancelled" && a.status !== "done";
+        const canConfirm = isActive && a.confirmation_status !== "confirmed";
+        return `
         <div class="appt-item">
           <div>
-            <div><b>${escapeHtml(a.customer_name)}</b> · ${escapeHtml(a.service)} <span class="pill ${
-          a.status === "cancelled" ? "pill-err" : "pill-ok"
-        }">${escapeHtml(a.status)}</span></div>
-            <div class="hint-text">${escapeHtml(a.start_at)} (${a.duration_min}分钟) · ${escapeHtml(a.phone_masked)} · <code>${escapeHtml(a.id)}</code></div>
+            <div>
+              <b>${escapeHtml(a.customer_name)}</b> · ${escapeHtml(a.service)}
+              <span class="appt-badges">
+                <span class="pill ${a.status === "cancelled" ? "pill-err" : "pill-ok"}">${escapeHtml(a.status)}</span>
+                ${a.status !== "cancelled" ? `<span class="pill ${cfmCls}">${escapeHtml(cfmLabel)}</span>` : ""}
+              </span>
+            </div>
+            <div class="hint-text">${escapeHtml(a.start_at.replace("T", " "))} (${a.duration_min}分钟) · ${escapeHtml(a.phone_masked)} · <code>${escapeHtml(a.id)}</code></div>
           </div>
           <div class="appt-actions">
             ${
               a.status !== "cancelled"
-                ? `<button type="button" class="btn btn-sm btn-outline" data-remind="${escapeHtml(a.id)}" data-phone="${escapeHtml(a.phone || "")}">提醒外呼</button>
+                ? `${canConfirm ? `<button type="button" class="btn btn-sm btn-primary" data-confirm="${escapeHtml(a.id)}">确认到店</button>` : ""}
+                   <button type="button" class="btn btn-sm btn-outline" data-remind="${escapeHtml(a.id)}">提醒外呼</button>
                    <button type="button" class="btn btn-sm btn-outline" data-done="${escapeHtml(a.id)}">完成</button>
                    <button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(a.id)}">取消</button>`
                 : ""
             }
           </div>
         </div>
-      `
-      )
+      `;
+      })
       .join("");
+
+    list.querySelectorAll("[data-confirm]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/api/appointments/${encodeURIComponent(btn.dataset.confirm)}/confirm`, { method: "POST" });
+          showToast(`已确认预约 ${btn.dataset.confirm} 准时到店`);
+          loadCalendar();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
 
     list.querySelectorAll("[data-cancel]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -600,24 +641,10 @@
     list.querySelectorAll("[data-remind]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const apptId = btn.dataset.remind;
-        const phone = (btn.dataset.phone || "").trim();
-        if (!phone) {
-          $("outboundApptInput").value = apptId;
-          switchView("call-desk");
-          document.querySelector('.sub-tab[data-desk-tab="outbound"]').click();
-          showToast(`请补充号码后发起 ${apptId} 提醒外呼`);
-          return;
-        }
         try {
-          const res = await api("/api/calls/outbound", {
-            method: "POST",
-            body: JSON.stringify({
-              to: phone,
-              purpose: "appointment_reminder",
-              appointment_id: apptId,
-            }),
-          });
-          showToast(`已触发${res.status === "queued" ? "Twilio" : "模拟"}提醒外呼 · ${res.call_id}`);
+          const res = await api(`/api/appointments/${encodeURIComponent(apptId)}/remind`, { method: "POST" });
+          showToast(`已触发${res.status === "queued" ? "Twilio" : "模拟"}提醒外呼 · ${res.call_id}（${res.to_masked}）`);
+          loadCalendar();
         } catch (err) {
           showToast(err.message);
         }
@@ -862,6 +889,26 @@
 
   $("calRefreshBtn").addEventListener("click", loadCalendar);
   $("calShowAllDates").addEventListener("change", loadCalendar);
+  $("calConfirmFilter").addEventListener("change", loadCalendar);
+  $("batchRemindBtn").addEventListener("click", async () => {
+    const dateVal = $("calDateInput").value || state.selectedDate;
+    try {
+      const res = await api("/api/appointments/remind-unconfirmed", {
+        method: "POST",
+        body: JSON.stringify({ date: dateVal, include_reminded: false }),
+      });
+      const notes = [];
+      if (res.skipped_confirmed) notes.push(`跳过已确认 ${res.skipped_confirmed}`);
+      if (res.skipped_already_reminded) notes.push(`跳过已提醒 ${res.skipped_already_reminded}`);
+      if (res.skipped_blackout) notes.push(`停接拦截 ${res.skipped_blackout}`);
+      if (res.skipped_no_phone) notes.push(`无号跳过 ${res.skipped_no_phone}`);
+      const tail = notes.length ? `（${notes.join(" · ")}）` : "";
+      showToast(`已发送 ${res.sent_count} 路提醒外呼${tail}`);
+      loadCalendar();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
   $("calServiceSelect").addEventListener("change", loadCalendar);
   $("calDateInput").addEventListener("change", loadCalendar);
   $("calTodayBtn").addEventListener("click", () => {
@@ -1079,6 +1126,7 @@
     $("tplBooking").value = t.booking_confirmed || "";
     $("tplReschedule").value = t.reschedule_confirmed || "";
     $("tplCancel").value = t.cancel_confirmed || "";
+    $("tplConfirm").value = t.confirm_confirmed || "";
     $("tplWaitlist").value = t.waitlist_confirmed || "";
     $("tplEscalate").value = t.escalate || "";
     $("tplFallback").value = t.fallback || "";
@@ -1116,6 +1164,7 @@
             booking_confirmed: $("tplBooking").value,
             reschedule_confirmed: $("tplReschedule").value,
             cancel_confirmed: $("tplCancel").value,
+            confirm_confirmed: $("tplConfirm").value,
             waitlist_confirmed: $("tplWaitlist").value,
             escalate: $("tplEscalate").value,
             fallback: $("tplFallback").value,
