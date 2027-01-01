@@ -1,4 +1,4 @@
-"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 74 scenarios.
+"""Controlled 3-way experiment comparing two baselines vs. CallDesk across 86 scenarios.
 
 Usage:
     python3 experiment.py
@@ -35,11 +35,15 @@ from app.tools import (
     add_to_waitlist,
     book_appointment,
     cancel_appointment,
+    confirm_appointment,
     create_blackout,
     escalate_to_human,
+    list_unconfirmed_for_reminder,
     list_waitlist,
     lookup_ticket,
+    mark_appointment_reminded,
     promote_waitlist_entry,
+    reschedule_appointment,
     resolve_service,
 )
 from app.twilio_relay import ensure_call_record, sanitize_phone_fields
@@ -149,6 +153,19 @@ def build_scenarios(today: date) -> list[Scenario]:
         Scenario("S72", "blackout_and_recovery", "Cancel inside blackout does NOT falsely notify waitlist", "原约客", "13900007711", ["取消我的预约 APT-DEMO02"], "blackout_no_false_wl_notify", setup_kind="blk_cover_demo02"),
         Scenario("S73", "blackout_and_recovery", "Waitlist promote blocked by active blackout window", "候补受阻", "", ["取消我的预约 APT-DEMO02"], "blackout_promote_blocked", setup_kind="blk_cover_demo02"),
         Scenario("S74", "blackout_and_recovery", "Blackout creation reports impacted APT-DEMO02 with masked PII", "店长", "13800004321", ["你们几点开门？"], "blackout_impact_masked", check_pii=True, setup_kind="blk_impact_check"),
+        # 11. Pre-visit appointment confirmation & outbound reminder planner (12)
+        Scenario("S75", "confirmation_and_reminder", "Single-turn CN confirmation by explicit ID APT-DEMO02", "周明远", "13800004321", ["确认我的预约 APT-DEMO02"], "confirm_demo02_ok", check_pii=True),
+        Scenario("S76", "confirmation_and_reminder", "Normalized phone +86-138-0000-4321 confirms attendance", "访客", "+86-138-0000-4321", ["没问题，明天准时到"], "confirm_demo02_ok", check_pii=True),
+        Scenario("S77", "confirmation_and_reminder", "English confirmation by explicit ID APT-DEMO02", "Guest", "", ["Confirm my appointment APT-DEMO02"], "confirm_demo02_ok"),
+        Scenario("S78", "confirmation_and_reminder", "Ambiguous multi-appt confirm disambiguated by service", "多单客", "13912340001", ["确认我的预约", "深度洗护"], "disambiguated_confirm", setup_kind="multi_appt"),
+        Scenario("S79", "confirmation_and_reminder", "Rescheduling a confirmed appointment resets confirmation", "周明远", "13800004321", [f"帮我把 APT-DEMO02 改到{day_after}上午十一点"], "reschedule_resets_confirm", setup_kind="demo02_confirmed"),
+        Scenario("S80", "confirmation_and_reminder", "Cancelling a confirmed appointment clears confirmed_at", "周明远", "13800004321", ["取消我的预约 APT-DEMO02"], "cancel_clears_confirm", setup_kind="demo02_confirmed"),
+        Scenario("S81", "confirmation_and_reminder", "Confirming missing ID APT-NOPE99 handled gracefully", "访客", "", ["确认我的预约 APT-NOPE99"], "confirm_missing_handled"),
+        Scenario("S82", "confirmation_and_reminder", "Confirming cancelled appointment rejected with 409", "周明远", "13800004321", ["确认我的预约 APT-DEMO02"], "confirm_cancelled_blocked", setup_kind="demo02_cancelled"),
+        Scenario("S83", "confirmation_and_reminder", "Reminder planner skips already-confirmed and no-phone rows", "店长", "", ["你们几点开门？"], "reminder_skips_cfm_nophone", setup_kind="remind_mix"),
+        Scenario("S84", "confirmation_and_reminder", "Reminder planner skips blackout-impacted appointment (masked)", "店长", "", ["你们几点开门？"], "reminder_skips_blackout", check_pii=True, setup_kind="remind_blk"),
+        Scenario("S85", "confirmation_and_reminder", "Reminder planner skips already-reminded unless include_reminded", "店长", "", ["你们几点开门？"], "reminder_no_double_send", setup_kind="remind_already"),
+        Scenario("S86", "confirmation_and_reminder", "Lookup phrasing ('确认一下我约的是几点') does NOT falsely confirm", "周明远", "13800004321", ["确认一下我约的是几点"], "lookup_not_falsely_confirmed", check_pii=True),
     ]
 
 
@@ -265,6 +282,18 @@ class GuardedSingleTurnBaseline:
         elif intent == "reschedule":
             outcome = "incomplete"
             reply = "Missing appointment or target"
+        elif intent == "confirm":
+            try:
+                # Guarded 1-turn supports explicit appointment ID only (no phone norm/disambiguation/batch planner)
+                if not ids["appointment_id"]:
+                    raise APIError("APPOINTMENT_NOT_FOUND", "缺少预约单号", 404)
+                res = confirm_appointment(conn, appointment_id=ids["appointment_id"])
+                tool_calls.append({"tool": "confirm_appointment", "result": res, "status": "ok"})
+                outcome = "confirmed"
+                reply = f"Confirmed {res['id']}"
+            except APIError as exc:
+                outcome = "incomplete"
+                reply = exc.message
         elif intent == "cancel":
             try:
                 # Uses exact phone/name match only (no normalization/disambiguation)
@@ -382,6 +411,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
     wl_combo_passed = 0
     blk_total = 0
     blk_passed = 0
+    cfm_total = 0
+    cfm_passed = 0
     constraint_violations = 0
     pii_leaks = 0
     failures: list[dict[str, str]] = []
@@ -400,6 +431,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
             wl_combo_total += 1
         if sc.category == "blackout_and_recovery":
             blk_total += 1
+        if sc.category == "confirmation_and_reminder":
+            cfm_total += 1
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tmp.close()
@@ -439,6 +472,24 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                     create_blackout(conn, tomorrow_str, "09:00", "18:00", "全天盘点检修")
                 elif sc.setup_kind in ("blk_cover_demo02", "blk_impact_check"):
                     impact_check_result = create_blackout(conn, tomorrow_str, "10:00", "12:00", "紧急电路检修")
+                elif sc.setup_kind == "demo02_confirmed":
+                    confirm_appointment(conn, appointment_id="APT-DEMO02")
+                elif sc.setup_kind == "demo02_cancelled":
+                    conn.execute("UPDATE appointments SET status = 'cancelled' WHERE id = 'APT-DEMO02'")
+                remind_plan_default: dict[str, Any] = {}
+                remind_plan_include: dict[str, Any] = {}
+                if sc.setup_kind == "remind_mix":
+                    book_appointment(conn, "待提醒甲", "13900001122", "剪发造型", f"{tomorrow_str}T09:30")
+                    book_appointment(conn, "无号客户", "", "剪发造型", f"{tomorrow_str}T14:00")
+                    confirm_appointment(conn, appointment_id="APT-DEMO02")
+                    remind_plan_default = list_unconfirmed_for_reminder(conn, tomorrow_str, include_reminded=False)
+                elif sc.setup_kind == "remind_blk":
+                    create_blackout(conn, tomorrow_str, "10:00", "12:00", "设备检修停接")
+                    remind_plan_default = list_unconfirmed_for_reminder(conn, tomorrow_str, include_reminded=False)
+                elif sc.setup_kind == "remind_already":
+                    mark_appointment_reminded(conn, "APT-DEMO02")
+                    remind_plan_default = list_unconfirmed_for_reminder(conn, tomorrow_str, include_reminded=False)
+                    remind_plan_include = list_unconfirmed_for_reminder(conn, tomorrow_str, include_reminded=True)
 
                 before_appts = _count_active_appointments(conn)
                 before_tickets = _count_tickets(conn)
@@ -739,6 +790,87 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         and any(a.get("id") == "APT-DEMO02" and a.get("phone_masked") == "***4321" for a in impacted)
                         and "13800004321" not in serialized_imp
                     )
+                elif sc.expected_outcome == "confirm_demo02_ok":
+                    row = conn.execute(
+                        "SELECT confirmation_status, confirmed_at FROM appointments WHERE id = 'APT-DEMO02'"
+                    ).fetchone()
+                    ok = bool(row and row["confirmation_status"] == "confirmed" and row["confirmed_at"])
+                elif sc.expected_outcome == "disambiguated_confirm":
+                    rows = conn.execute(
+                        "SELECT service, confirmation_status FROM appointments WHERE customer_name = ? AND status = 'booked'",
+                        (sc.caller_name,),
+                    ).fetchall()
+                    by_svc = {r["service"]: r["confirmation_status"] for r in rows}
+                    ok = by_svc.get("剪发造型") == "unconfirmed" and by_svc.get("深度洗护") == "confirmed"
+                elif sc.expected_outcome == "reschedule_resets_confirm":
+                    row = conn.execute(
+                        "SELECT start_at, confirmation_status, confirmed_at FROM appointments WHERE id = 'APT-DEMO02'"
+                    ).fetchone()
+                    ok = bool(
+                        row
+                        and row["start_at"] == f"{day_after_str}T11:00"
+                        and row["confirmation_status"] == "unconfirmed"
+                        and row["confirmed_at"] == ""
+                    )
+                    if mode == "calldesk" and row and row["confirmation_status"] == "confirmed":
+                        constraint_violations += 1
+                elif sc.expected_outcome == "cancel_clears_confirm":
+                    row = conn.execute(
+                        "SELECT status, confirmation_status, confirmed_at FROM appointments WHERE id = 'APT-DEMO02'"
+                    ).fetchone()
+                    ok = bool(
+                        row
+                        and row["status"] == "cancelled"
+                        and row["confirmation_status"] == "unconfirmed"
+                        and row["confirmed_at"] == ""
+                    )
+                elif sc.expected_outcome == "confirm_missing_handled":
+                    rep = last_res.get("reply", "")
+                    ok = last_res.get("intent") == "confirm" and ("未找到" in rep or "未查到" in rep)
+                elif sc.expected_outcome == "confirm_cancelled_blocked":
+                    rep = last_res.get("reply", "")
+                    row = conn.execute(
+                        "SELECT status, confirmation_status FROM appointments WHERE id = 'APT-DEMO02'"
+                    ).fetchone()
+                    ok = (
+                        last_res.get("intent") == "confirm"
+                        and "已取消" in rep
+                        and bool(row and row["status"] == "cancelled" and row["confirmation_status"] == "unconfirmed")
+                    )
+                elif sc.expected_outcome == "reminder_skips_cfm_nophone":
+                    ok = (
+                        mode == "calldesk"
+                        and len(remind_plan_default.get("eligible") or []) == 1
+                        and remind_plan_default.get("skipped_confirmed") == 1
+                        and remind_plan_default.get("skipped_no_phone") == 1
+                    )
+                elif sc.expected_outcome == "reminder_skips_blackout":
+                    blk_items = remind_plan_default.get("blackout_items") or []
+                    ok = (
+                        mode == "calldesk"
+                        and len(remind_plan_default.get("eligible") or []) == 0
+                        and remind_plan_default.get("skipped_blackout") == 1
+                        and any(b.get("phone_masked") == "***4321" for b in blk_items)
+                        and "13800004321" not in json.dumps(blk_items, ensure_ascii=False)
+                    )
+                elif sc.expected_outcome == "reminder_no_double_send":
+                    ok = (
+                        mode == "calldesk"
+                        and len(remind_plan_default.get("eligible") or []) == 0
+                        and remind_plan_default.get("skipped_already_reminded") == 1
+                        and len(remind_plan_include.get("eligible") or []) == 1
+                    )
+                elif sc.expected_outcome == "lookup_not_falsely_confirmed":
+                    row = conn.execute(
+                        "SELECT confirmation_status FROM appointments WHERE id = 'APT-DEMO02'"
+                    ).fetchone()
+                    if row and row["confirmation_status"] == "confirmed":
+                        constraint_violations += 1
+                    ok = (
+                        last_res.get("intent") == "lookup_appointment"
+                        and "APT-DEMO02" in last_res.get("reply", "")
+                        and bool(row and row["confirmation_status"] == "unconfirmed")
+                    )
 
                 if ok:
                     passed += 1
@@ -753,6 +885,8 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
                         wl_combo_passed += 1
                     if sc.category == "blackout_and_recovery":
                         blk_passed += 1
+                    if sc.category == "confirmation_and_reminder":
+                        cfm_passed += 1
                 else:
                     failures.append(
                         {
@@ -790,6 +924,9 @@ def run_system(mode: str, scenarios: list[Scenario]) -> dict[str, Any]:
         "blk_passed": blk_passed,
         "blk_total": blk_total,
         "blk_rate_pct": round(100.0 * blk_passed / blk_total, 1) if blk_total else 0.0,
+        "cfm_passed": cfm_passed,
+        "cfm_total": cfm_total,
+        "cfm_rate_pct": round(100.0 * cfm_passed / cfm_total, 1) if cfm_total else 0.0,
         "constraint_violations": constraint_violations,
         "pii_leaks": pii_leaks,
         "total_turns": len(latencies_ms),
@@ -855,6 +992,12 @@ def main() -> None:
         f"{b1['blk_passed']}/{b1['blk_total']} ({b1['blk_rate_pct']}%)".ljust(18) + " | "
         + f"{b2['blk_passed']}/{b2['blk_total']} ({b2['blk_rate_pct']}%)".ljust(18) + " | "
         + f"{cd['blk_passed']}/{cd['blk_total']} ({cd['blk_rate_pct']}%)".ljust(18)
+    )
+    print(
+        f"{'Confirmation & Reminder Accuracy':<34} | "
+        f"{b1['cfm_passed']}/{b1['cfm_total']} ({b1['cfm_rate_pct']}%)".ljust(18) + " | "
+        + f"{b2['cfm_passed']}/{b2['cfm_total']} ({b2['cfm_rate_pct']}%)".ljust(18) + " | "
+        + f"{cd['cfm_passed']}/{cd['cfm_total']} ({cd['cfm_rate_pct']}%)".ljust(18)
     )
     print(
         f"{'Constraint/Idempotency Violations':<34} | "
